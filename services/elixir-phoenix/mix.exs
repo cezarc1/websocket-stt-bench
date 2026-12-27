@@ -8,7 +8,6 @@ defmodule SttGateway.MixProject do
       elixir: "1.19.5",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
-      aliases: aliases(),
       deps: deps(),
       releases: releases(),
       dialyzer: [
@@ -35,12 +34,6 @@ defmodule SttGateway.MixProject do
       {:finch, "0.21.0"},
       {:credo, "1.7.18", only: [:dev, :test], runtime: false},
       {:dialyxir, "1.4.7", only: [:dev], runtime: false}
-    ]
-  end
-
-  defp aliases do
-    [
-      test: ["test"]
     ]
   end
 

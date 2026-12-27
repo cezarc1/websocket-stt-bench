@@ -20,6 +20,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
@@ -28,15 +29,9 @@ import stt.inference.Inference;
 import stt.inference.InferenceException;
 import stt.protocol.ErrorKind;
 import stt.protocol.ErrorStage;
-import stt.protocol.Frame;
 import stt.protocol.InferResponse;
 import stt.protocol.Protocol;
 
-/**
- * Unit tests for {@link Session}. Drives {@code tryFlush(...)} directly through its
- * package-private hook, mirroring {@code session_test.go}. End-to-end protocol wiring is verified
- * by the cross-runtime conformance check in {@code just conformance}.
- */
 final class SessionTest {
 
     private static final Config CONFIG =
@@ -47,22 +42,15 @@ final class SessionTest {
         return new Session(CONFIG, inference, MAPPER);
     }
 
-    private static Frame frame(long seq, byte fill) {
-        byte[] payload = new byte[Protocol.FRAME_BYTES];
-        Arrays.fill(payload, fill);
-        return new Frame(seq, payload, System.nanoTime());
-    }
-
-    private static void pushFrame(Session session, Frame f) {
-        session.buffer.add(f);
-        session.seq = f.seq();
+    private static void pushFrame(Session session, byte fill) {
+        session.frames.append(bytes(Protocol.FRAME_BYTES, fill), null, System.nanoTime(), Session.MAX_BACKLOG_FRAMES);
     }
 
     @Test
     void flushBuildsPartialAndZerosOutTheBuffer() throws Exception {
         InferResponse canned = new InferResponse(1.5, 2L, 3L, 1280L, "now", 1280L);
         Session session = newSession((body, passes) -> canned);
-        pushFrame(session, frame(1L, (byte) 0x01));
+        pushFrame(session, (byte) 0x01);
 
         session.tryFlush(2.5);
         String payload = session.outbox.poll(1, TimeUnit.SECONDS);
@@ -92,12 +80,12 @@ final class SessionTest {
             return new InferResponse(0.0, 0L, 0L, 1L, "x", 1L);
         };
         Session session = newSession(parkOnce);
-        pushFrame(session, frame(1L, (byte) 0x01));
+        pushFrame(session, (byte) 0x01);
 
         Thread first = Thread.ofPlatform().start(() -> session.tryFlush(0.0));
         assertTrue(started.await(1, TimeUnit.SECONDS), "first inference must have started");
 
-        pushFrame(session, frame(2L, (byte) 0x02));
+        pushFrame(session, (byte) 0x02);
         session.tryFlush(0.0);
         assertEquals(1, session.bufferedFrames(), "second frame must remain buffered while inflight");
 
@@ -114,7 +102,7 @@ final class SessionTest {
             throw new InferenceException(ErrorStage.INFERENCE_REQUEST, ErrorKind.TIMEOUT, "timed out", null, true);
         };
         Session session = newSession(erroring);
-        pushFrame(session, frame(1L, (byte) 0x01));
+        pushFrame(session, (byte) 0x01);
 
         session.tryFlush(0.0);
         String payload = session.outbox.poll(1, TimeUnit.SECONDS);
@@ -126,14 +114,12 @@ final class SessionTest {
         assertTrue(node.get("retryable").asBoolean());
     }
 
-    /// Records what the gateway writes. Optionally blocks inside `send(String)` to model a writer
-    /// that is mid-frame when the receive thread wants to close.
     private static final class FakeWsSession implements WsSession {
         final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        final List<String> texts = Collections.synchronizedList(new ArrayList<>());
         volatile int closeCode;
         volatile @Nullable CountDownLatch sendEntered;
         volatile @Nullable CountDownLatch releaseSend;
-        /** When set, `send(String)` parks until interrupted (a client that stopped reading). */
         volatile @Nullable CountDownLatch blockUntilInterrupted;
 
         volatile boolean sendWasInterrupted;
@@ -146,7 +132,6 @@ final class SessionTest {
                 try {
                     new CountDownLatch(1).await();
                 } catch (InterruptedException e) {
-                    // Mirrors an interrupted vthread blocked in socket I/O: socket closed, send fails.
                     sendWasInterrupted = true;
                     events.add("send-failed");
                     throw new UncheckedIOException(new SocketException("Closed by interrupt"));
@@ -162,6 +147,7 @@ final class SessionTest {
                     Thread.currentThread().interrupt();
                 }
             }
+            texts.add(text);
             events.add("text");
             return this;
         }
@@ -212,7 +198,6 @@ final class SessionTest {
         return BufferData.create(data);
     }
 
-    /// Waits until the session's writer has sent at least `count` text frames to `ws`.
     private static void awaitTextSends(FakeWsSession ws, int count) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (ws.events.stream().filter("text"::equals).count() < count) {
@@ -282,8 +267,10 @@ final class SessionTest {
         byte[] expected = new byte[Protocol.FRAME_BYTES];
         Arrays.fill(expected, 0, 300, (byte) 1);
         Arrays.fill(expected, 300, Protocol.FRAME_BYTES, (byte) 2);
-        assertArrayEquals(expected, session.buffer.getFirst().payload());
-        assertEquals(1L, session.buffer.getFirst().seq());
+        var batch = session.frames.drain();
+        assertNotNull(batch);
+        assertArrayEquals(expected, batch.body());
+        assertEquals(1L, batch.oldestSeq());
         session.onClose(ws, 1000, "normal");
     }
 
@@ -342,9 +329,7 @@ final class SessionTest {
         assertEquals(List.of("text", "close:1000"), ws.events, "no frame may follow or interleave the close");
     }
 
-    /// A writer wedged forever in `send()` (Helidon has no write timeout) must not hang the
-    /// receive thread: after the bounded wait the workers are interrupted, the send fails, and the
-    /// close completes — with no partial written after (or interleaved with) the close frame.
+    /// Interrupting a writer wedged in `send()` must let the close complete with no partial after it.
     @Test
     void clientCloseCompletesWhenWriterIsWedgedInSend() throws Exception {
         FakeWsSession ws = new FakeWsSession();
@@ -369,7 +354,6 @@ final class SessionTest {
         assertEquals(List.of("send-failed", "close:1000"), ws.events);
     }
 
-    /// Same, for our own protocol-error close (1003 here) issued from the receive thread.
     @Test
     void protocolErrorCloseCompletesWhenWriterIsWedgedInSend() throws Exception {
         FakeWsSession ws = new FakeWsSession();
@@ -396,8 +380,8 @@ final class SessionTest {
             return new InferResponse(0.0, 0L, 0L, 1L, "x", 1L);
         };
         Session session = newSession(flaky);
-        pushFrame(session, frame(1L, (byte) 0x01));
-        pushFrame(session, frame(2L, (byte) 0x02));
+        pushFrame(session, (byte) 0x01);
+        pushFrame(session, (byte) 0x02);
 
         session.tryFlush(0.0);
         String error = session.outbox.poll(1, TimeUnit.SECONDS);
@@ -412,15 +396,13 @@ final class SessionTest {
         assertEquals(2L, node.get("newest_frame_seq").asLong());
         assertEquals(2, node.get("frames").asInt());
 
-        pushFrame(session, frame(3L, (byte) 0x03));
+        pushFrame(session, (byte) 0x03);
         session.tryFlush(0.0);
         JsonNode next = MAPPER.readTree(session.outbox.poll(1, TimeUnit.SECONDS));
         assertEquals(Protocol.PARTIAL_TYPE, next.get("type").asText());
         assertEquals(3L, next.get("oldest_frame_seq").asLong(), "next flush continues the seq range");
     }
 
-    /// Under overload (inference never drains the buffer) the session is closed with 1013 at the
-    /// cap rather than buffering without bound, and no frame past the cap is silently accepted.
     @Test
     void backlogOverCapClosesWithTryAgainLater() {
         FakeWsSession ws = new FakeWsSession();
@@ -434,25 +416,335 @@ final class SessionTest {
         session.onMessage(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), true);
         assertEquals(Protocol.CLOSE_TRY_AGAIN_LATER, ws.closeCode);
         assertEquals(Session.MAX_BACKLOG_FRAMES, session.bufferedFrames(), "overflow frame is not buffered");
-        assertEquals(Session.MAX_BACKLOG_FRAMES, session.seq, "seq stays contiguous with what was buffered");
+        assertEquals(Session.MAX_BACKLOG_FRAMES, session.frames.seq(), "seq stays contiguous with what was buffered");
     }
 
-    /// A backlog the SLO allows (well past one flush interval) never trips the cap, and draining
-    /// resets it.
     @Test
     void passingLoadBacklogNeverTripsTheCap() throws Exception {
         FakeWsSession ws = new FakeWsSession();
         Session session = started(ws);
         for (int round = 0; round < 3; round++) {
-            for (int i = 0; i < 150; i++) { // 3 s of audio: ~2x the oldest-frame p95 gate
+            for (int i = 0; i < 150; i++) {
                 session.onMessage(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), true);
             }
             session.tryFlush(0.0);
-            // A started session's writer thread drains the outbox to the socket, so polling the
-            // outbox here would race it; wait for the partial to reach the socket instead.
+            // The writer thread drains the outbox; wait on the socket instead of polling the outbox.
             awaitTextSends(ws, round + 1);
         }
         assertEquals(0, ws.closeCode);
         session.onClose(ws, 1000, "normal");
+    }
+
+    @Test
+    void lateFlushKeepsEveryFrameInOrder() {
+        Session session = newSession(STUB);
+        int n = FrameBuffer.TYPICAL_BATCH * 2 + 7;
+        for (int i = 0; i < n; i++) {
+            pushFrame(session, (byte) i);
+        }
+        var batch = session.frames.drain();
+        assertNotNull(batch);
+        assertEquals(n, batch.frames());
+        assertEquals(n * Protocol.FRAME_BYTES, batch.body().length);
+        assertEquals(1L, batch.oldestSeq());
+        assertEquals(n, batch.newestSeq());
+        for (int i = 0; i < n; i++) {
+            assertEquals((byte) i, batch.body()[i * Protocol.FRAME_BYTES + Protocol.FRAME_BYTES - 1]);
+        }
+        pushFrame(session, (byte) 1);
+        var next = session.frames.drain();
+        assertNotNull(next);
+        assertEquals(n + 1, next.oldestSeq());
+    }
+
+    @Test
+    void stuckFlushClosesButAProcessStallDoesNot() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        Inference blocking = (body, passes) -> {
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new InferResponse(0.0, 0L, 0L, 1L, "x", 1L);
+        };
+        FakeWsSession ws = new FakeWsSession();
+        Session session = newSession(blocking);
+        session.onMessage(ws, START, true);
+        pushFrame(session, (byte) 1);
+        Thread flush = Thread.ofPlatform().start(() -> session.tryFlush(0.0));
+        while (session.bufferedFrames() != 0) {
+            Thread.sleep(1);
+        }
+        long tick = TimeUnit.MILLISECONDS.toNanos(20);
+        long now = 0;
+        // A 7 s gap (process stall) followed by a burst read of the socket backlog must not close.
+        session.appendAt(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), null, now);
+        now += TimeUnit.SECONDS.toNanos(7);
+        for (int i = 0; i < 100; i++) {
+            session.appendAt(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), null, now);
+        }
+        assertEquals(0, ws.closeCode, "a stall must not close the session");
+        // 6 s of steady frames with the flush still stuck must close.
+        for (int i = 0; i < 6 * 50 + 2 && ws.closeCode == 0; i++) {
+            now += tick;
+            session.appendAt(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), null, now);
+        }
+        assertEquals(Protocol.CLOSE_TRY_AGAIN_LATER, ws.closeCode);
+        release.countDown();
+        flush.join(1000);
+    }
+
+    private static final long INTERVAL_NANOS = CONFIG.flushInterval().toNanos();
+
+    /// Records when each inference call starts and returns; the call numbered `failing` throws.
+    private static final class TimedInference implements Inference {
+        final List<Long> starts = Collections.synchronizedList(new ArrayList<>());
+        final List<Long> ends = Collections.synchronizedList(new ArrayList<>());
+        private final long firstCallMillis;
+        private final int failing;
+
+        TimedInference(long firstCallMillis, int failing) {
+            this.firstCallMillis = firstCallMillis;
+            this.failing = failing;
+        }
+
+        @Override
+        public InferResponse infer(byte[] body, int cpuPasses) {
+            var call = starts.size() + 1;
+            starts.add(System.nanoTime());
+            try {
+                Thread.sleep(call == 1 ? firstCallMillis : 50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ends.add(System.nanoTime());
+            if (call == failing) {
+                throw new InferenceException(ErrorStage.INFERENCE_REQUEST, ErrorKind.TIMEOUT, "timed out", null, true);
+            }
+            return new InferResponse(0.0, 0L, 0L, 1L, "x", 1L);
+        }
+
+        void awaitCalls(int count) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (starts.size() < count) {
+                assertTrue(
+                        System.nanoTime() < deadline, "expected " + count + " inference calls, got " + starts.size());
+                Thread.sleep(5);
+            }
+        }
+    }
+
+    /// Streams frames into the session every 20 ms (the protocol cadence) until stopped.
+    private static Thread feed(Session session, FakeWsSession ws, AtomicBoolean stop) {
+        return Thread.ofPlatform().start(() -> {
+            while (!stop.get()) {
+                session.onMessage(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), true);
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        });
+    }
+
+    private static List<JsonNode> sent(FakeWsSession ws) throws Exception {
+        var nodes = new ArrayList<JsonNode>();
+        for (var text : List.copyOf(ws.texts)) {
+            nodes.add(MAPPER.readTree(text));
+        }
+        return nodes;
+    }
+
+    /// A failed call may still be running on the inference server: even when the session is behind
+    /// schedule, the next request waits until one flush interval after the failed one started.
+    @Test
+    void failedCallDelaysNextRequestUntilOneIntervalAfterItStarted() throws Exception {
+        // Call 1 overruns two ticks so call 2 starts behind schedule; call 2 fails after 50 ms.
+        var inference = new TimedInference(2300, 2);
+        FakeWsSession ws = new FakeWsSession();
+        Session session = newSession(inference);
+        session.onMessage(ws, START, true);
+        var stop = new AtomicBoolean();
+        var feeder = feed(session, ws, stop);
+        try {
+            inference.awaitCalls(3);
+            awaitTextSends(ws, 3);
+        } finally {
+            stop.set(true);
+            feeder.join(1000);
+            session.onClose(ws, 1000, "normal");
+        }
+
+        long secondStart = inference.starts.get(1);
+        long secondGap = secondStart - inference.ends.get(0);
+        assertTrue(secondGap < TimeUnit.MILLISECONDS.toNanos(200), "call 2 must start right after slow call 1");
+        long thirdAfterFailure = inference.starts.get(2) - secondStart;
+        assertTrue(
+                thirdAfterFailure >= INTERVAL_NANOS - TimeUnit.MILLISECONDS.toNanos(5),
+                "call 3 started " + TimeUnit.NANOSECONDS.toMillis(thirdAfterFailure) + " ms after the failed call");
+        assertTrue(
+                thirdAfterFailure < INTERVAL_NANOS + TimeUnit.MILLISECONDS.toNanos(300),
+                "call 3 must follow as soon as the interval has passed");
+
+        var messages = sent(ws).subList(0, 3);
+        assertEquals(
+                List.of(Protocol.PARTIAL_TYPE, Protocol.ERROR_TYPE, Protocol.PARTIAL_TYPE),
+                messages.stream().map(m -> m.get("type").asText()).toList());
+        assertEquals(
+                1,
+                sent(ws).stream()
+                        .filter(m -> Protocol.ERROR_TYPE.equals(m.get("type").asText()))
+                        .count());
+        for (int i = 1; i < 3; i++) {
+            assertEquals(
+                    messages.get(i - 1).get("newest_frame_seq").asLong() + 1,
+                    messages.get(i).get("oldest_frame_seq").asLong(),
+                    "frames must be contiguous across batches");
+        }
+        assertTrue(
+                messages.get(2).get("frames").asInt() >= 30,
+                "frames buffered during the wait go out in the next batch, got "
+                        + messages.get(2).get("frames"));
+        assertEquals(0, ws.closeCode, "the wait must not trip the backlog rule");
+    }
+
+    /// The wait applies only after failures: a slow successful call is followed at once.
+    @Test
+    void slowSuccessfulCallIsFollowedImmediately() throws Exception {
+        var inference = new TimedInference(TimeUnit.NANOSECONDS.toMillis(INTERVAL_NANOS) * 13 / 10, 0);
+        FakeWsSession ws = new FakeWsSession();
+        Session session = newSession(inference);
+        session.onMessage(ws, START, true);
+        var stop = new AtomicBoolean();
+        var feeder = feed(session, ws, stop);
+        try {
+            inference.awaitCalls(2);
+        } finally {
+            stop.set(true);
+            feeder.join(1000);
+            session.onClose(ws, 1000, "normal");
+        }
+        long gap = inference.starts.get(1) - inference.ends.get(0);
+        assertTrue(
+                gap < TimeUnit.MILLISECONDS.toNanos(200),
+                "call 2 started " + TimeUnit.NANOSECONDS.toMillis(gap) + " ms after slow call 1 returned");
+    }
+
+    /// Closing the session during the post-failure wait stops the flush thread promptly.
+    @Test
+    void closeDuringPostFailureWaitStopsFlushThreadPromptly() throws Exception {
+        var inference = new TimedInference(50, 1);
+        FakeWsSession ws = new FakeWsSession();
+        Session session = newSession(inference);
+        session.onMessage(ws, START, true);
+        session.onMessage(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), true);
+        inference.awaitCalls(1);
+        awaitTextSends(ws, 1);
+        var flush = session.flushThread;
+        assertNotNull(flush);
+        assertTrue(flush.isAlive(), "flush thread must be waiting out the interval");
+
+        long closedAt = System.nanoTime();
+        session.onClose(ws, 1000, "normal");
+        flush.join(500);
+        assertFalse(flush.isAlive(), "flush thread must stop on close");
+        assertTrue(System.nanoTime() - closedAt < TimeUnit.MILLISECONDS.toNanos(500));
+        assertTrue(inference.starts.size() == 1, "no request after the failed one, got " + inference.starts.size());
+    }
+
+    /// Flushes on schedule keep the cadence even when inference sleeps on the flush thread.
+    @Test
+    void onScheduleFlushesStartOneIntervalApart() throws Exception {
+        var inference = new TimedInference(50, 0);
+        FakeWsSession ws = new FakeWsSession();
+        Session session = newSession(inference);
+        session.onMessage(ws, START, true);
+        var stop = new AtomicBoolean();
+        var feeder = feed(session, ws, stop);
+        try {
+            inference.awaitCalls(4);
+        } finally {
+            stop.set(true);
+            feeder.join(1000);
+            session.onClose(ws, 1000, "normal");
+        }
+        for (int i = 1; i < 4; i++) {
+            long gap = inference.starts.get(i) - inference.starts.get(i - 1);
+            assertTrue(
+                    gap >= INTERVAL_NANOS * 9 / 10,
+                    "flush " + (i + 1) + " started " + TimeUnit.NANOSECONDS.toMillis(gap)
+                            + " ms after the previous one");
+        }
+    }
+
+    /// The post-failure wait is counted from when the failed call started, not when it ended.
+    @Test
+    void postFailureWaitIsAnchoredAtTheFailedCallsStart() throws Exception {
+        var inference = new TimedInference(450, 1);
+        FakeWsSession ws = new FakeWsSession();
+        Session session = newSession(inference);
+        session.onMessage(ws, START, true);
+        var stop = new AtomicBoolean();
+        var feeder = feed(session, ws, stop);
+        try {
+            inference.awaitCalls(2);
+        } finally {
+            stop.set(true);
+            feeder.join(1000);
+            session.onClose(ws, 1000, "normal");
+        }
+        long sinceFailedStart = inference.starts.get(1) - inference.starts.get(0);
+        assertTrue(
+                sinceFailedStart >= INTERVAL_NANOS - TimeUnit.MILLISECONDS.toNanos(5)
+                        && sinceFailedStart < INTERVAL_NANOS + TimeUnit.MILLISECONDS.toNanos(250),
+                "next request started " + TimeUnit.NANOSECONDS.toMillis(sinceFailedStart)
+                        + " ms after the failed call started (it ran 450 ms)");
+    }
+
+    /// With few frames buffered, only the stuck-in-flight rule can close: it fires once the flush has
+    /// been in flight for more than BACKLOG_LIMIT while frames kept arriving (gaps under STALL_GAP).
+    @Test
+    void stuckFlushClosesThroughTheTimeRuleNotTheFrameCap() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        Inference blocking = (body, passes) -> {
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new InferResponse(0.0, 0L, 0L, 1L, "x", 1L);
+        };
+        FakeWsSession ws = new FakeWsSession();
+        Session session = newSession(blocking);
+        session.onMessage(ws, START, true);
+        pushFrame(session, (byte) 1);
+        Thread flush = Thread.ofPlatform().start(() -> session.tryFlush(0.0));
+        try {
+            while (session.bufferedFrames() != 0) {
+                Thread.sleep(1);
+            }
+            long step = Session.STALL_GAP_NANOS - TimeUnit.MILLISECONDS.toNanos(100);
+            long now = 0;
+            session.appendAt(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), null, now);
+            int frames = 1;
+            while (ws.closeCode == 0 && frames < 100) {
+                now += step;
+                session.appendAt(ws, bytes(Protocol.FRAME_BYTES, (byte) 1), null, now);
+                frames++;
+                if (now <= Session.BACKLOG_LIMIT_NANOS) {
+                    assertEquals(0, ws.closeCode, "must not close before the limit, at " + now + " ns");
+                }
+            }
+            assertEquals(Protocol.CLOSE_TRY_AGAIN_LATER, ws.closeCode);
+            assertTrue(now > Session.BACKLOG_LIMIT_NANOS && now <= Session.BACKLOG_LIMIT_NANOS + step);
+            assertTrue(
+                    session.bufferedFrames() < Session.MAX_BACKLOG_FRAMES / 10,
+                    "frame cap cannot have fired with " + session.bufferedFrames() + " frames buffered");
+        } finally {
+            release.countDown();
+            flush.join(1000);
+        }
     }
 }

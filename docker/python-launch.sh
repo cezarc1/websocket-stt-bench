@@ -12,14 +12,14 @@
 # Two configurations:
 #   stock:  --workers 1 --runtime-mode st --runtime-threads 1
 #           1 Python loop, 1 single-threaded Rust I/O runtime. Baseline.
-#   mt:     --workers N --runtime-mode mt --runtime-threads N
-#           N Python loops sharing one interpreter without GIL contention,
-#           multi-threaded Rust I/O runtime (mt is Granian's recommendation
-#           for higher CPU counts). Headline free-threaded config.
+#   mt:     --workers N --runtime-mode mt --runtime-threads 1
+#           N Python loops (threads on 3.15t, processes on the GIL build),
+#           each with its own Rust I/O runtime. --runtime-threads is per
+#           worker, so the default of 1 gives N I/O threads, not N x N.
 #
 # GRANIAN_LOOPS = N picks the mt config. Absent => stock baseline.
-# WORKER_THREADS bounds each loop's default ThreadPoolExecutor (see
-# app/main.py lifespan); orthogonal to GRANIAN_LOOPS.
+# WORKER_THREADS sizes each loop's default executor (app/main.py); nothing on
+# the request path submits work to it.
 #
 # Granian's docs note that free-threaded tuning lacks production data —
 # this is one reasonable point in the configuration space, not the optimum.
@@ -35,11 +35,8 @@ TASK_IMPL="${GRANIAN_TASK_IMPL:-asyncio}"
 COMMON="--interface asgi --host 0.0.0.0 --port ${PORT} --loop ${LOOP_KIND} --task-impl ${TASK_IMPL} --no-access-log"
 
 if [ -n "${GRANIAN_LOOPS:-}" ]; then
-  # Granian docs recommend bumping --runtime-threads for highly-concurrent
-  # WebSocket workloads. Default here matches Python loop count (the
-  # vCPU-budget-aligned baseline); override via GRANIAN_RUNTIME_THREADS for
-  # contended configs (e.g., mt-single sees 4× error reduction at 2N).
-  RT_THREADS="${GRANIAN_RUNTIME_THREADS:-$GRANIAN_LOOPS}"
+  # Per worker; override via GRANIAN_RUNTIME_THREADS.
+  RT_THREADS="${GRANIAN_RUNTIME_THREADS:-1}"
   # shellcheck disable=SC2086
   exec granian ${COMMON} \
     --workers "${GRANIAN_LOOPS}" \

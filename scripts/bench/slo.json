@@ -1,0 +1,30 @@
+{
+  "version": "v2.4",
+  "_comment": "Gates for stt-eval. Thresholds are run9's, unchanged. The error-rate definition is docs/HARNESS_ARTIFACT_CONTRACT.md 7.3 and is the owner's to change; any change bumps version.",
+  "gates": {
+    "newest_p50_ms": 200.0,
+    "newest_p95_ms": 350.0,
+    "oldest_p50_ms": 1200.0,
+    "oldest_p95_ms": 1650.0,
+    "error_rate": 1e-05,
+    "frame_p95_ms": 1650
+  },
+  "harness": {
+    "harness_lag_p99_ms": 10.0,
+    "blocked_send_us": 5000,
+    "wake_after_block_us": 1000
+  },
+  "expected": {
+    "flush_interval_ms": 1000
+  },
+  "cadence": {
+    "min_median_frames": 40
+  },
+  "experience": {
+    "bad_latency_ms": 350.0
+  },
+  "witness": {
+    "clock_tolerance_us": 1000,
+    "overlap_tolerance_us": 5000
+  }
+}

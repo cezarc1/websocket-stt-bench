@@ -4,9 +4,7 @@ open! Async
 let close_protocol_error = 1002
 let close_message_too_big = 1009
 
-(* Upper bound on a reassembled fragmented message. The protocol's largest legitimate
-   message is the 640-byte PCM frame; this only stops a never-ending fragment stream from
-   growing memory without bound. *)
+(* Caps a reassembled fragmented message so an endless fragment stream cannot grow memory. *)
 let max_message_bytes = 64 * 1024
 
 let read_start_message payload =
@@ -19,18 +17,15 @@ let read_start_message payload =
      | Error e -> Error e)
 ;;
 
-(* State shared by the receive and writer loops. [close_sent] fences the writer loop: RFC
-   6455 §5.5.1 forbids data frames after our Close, but partials can still be queued in
-   the outbound pipe when we close. *)
+(* [close_sent] fences the writer loop: no data frames may follow our Close (RFC 6455 5.5.1). *)
 type conn =
   { session : Session.t
-  ; reader : Reader.t
   ; writer : Writer.t
   ; outbound_writer : string Pipe.Writer.t
+  ; header : Websocket_frame.header
   ; mutable started : bool
   ; mutable close_sent : bool
-  ; (* In-progress fragmented message: data opcode, fragments newest-first, total bytes. *)
-    mutable fragments : (Websocket_frame.opcode * string list * int) option
+  ; mutable fragments : (Websocket_frame.opcode * string list * int) option
   }
 
 let close_session c ~code =
@@ -46,65 +41,107 @@ let writer_loop ~outbound_pipe c =
     else Websocket_frame.write c.writer (Websocket_frame.text payload))
 ;;
 
-(* A complete (possibly reassembled) data message. *)
-let on_message c (opcode : Websocket_frame.opcode) payload ~continue =
+(* Handlers return 0 to keep reading or the close code to send. *)
+let on_message c (opcode : Websocket_frame.opcode) payload =
   match opcode with
   | Text when not c.started ->
     (match read_start_message payload with
      | Ok () ->
        c.started <- true;
-       continue ()
-     | Error _ -> close_session c ~code:close_protocol_error)
+       0
+     | Error _ -> close_protocol_error)
   | Binary when c.started ->
-    (match Session.on_binary c.session payload with
-     | Session.Continue -> continue ()
-     | Session.Close { code; reason = _ } -> close_session c ~code)
-  | Text | Binary | Continuation | Close | Ping | Pong | Other _ ->
-    close_session c ~code:close_protocol_error
+    (* A reassembled message is already unmasked: an all-zero mask leaves it as is. *)
+    let len = String.length payload in
+    Session.on_binary
+      c.session
+      (Bigstring.of_string ("\000\000\000\000" ^ payload))
+      ~pos:4
+      ~len
+      ~mask_pos:0
+  | Text | Binary | Continuation | Close | Ping | Pong | Other _ -> close_protocol_error
 ;;
 
-let rec receive_loop c =
-  let continue () = receive_loop c in
-  let protocol_close () = close_session c ~code:close_protocol_error in
-  match%bind Websocket_frame.read c.reader with
-  | `Eof ->
+let on_slow_frame c ~fin (opcode : Websocket_frame.opcode) payload =
+  match opcode, c.fragments with
+  (* Control frames may interleave with a fragmented message (RFC 6455 5.4). *)
+  | Ping, _ ->
+    Websocket_frame.write_frame c.writer (Websocket_frame.pong payload);
+    Websocket_frame.pause_reading
+  | Pong, _ -> 0
+  | Close, _ -> 1000
+  | (Text | Binary), None when fin -> on_message c opcode payload
+  | (Text | Binary), None ->
+    let len = String.length payload in
+    if len > max_message_bytes
+    then close_message_too_big
+    else (
+      c.fragments <- Some (opcode, [ payload ], len);
+      0)
+  | Continuation, Some (opcode, parts, len) ->
+    let len = len + String.length payload in
+    if len > max_message_bytes
+    then close_message_too_big
+    else if fin
+    then (
+      c.fragments <- None;
+      on_message c opcode (String.concat (List.rev (payload :: parts))))
+    else (
+      c.fragments <- Some (opcode, payload :: parts, len);
+      0)
+  | (Text | Binary), Some _ | Continuation, None | Other _, _ -> close_protocol_error
+;;
+
+(* The payload-independent refusals of [on_slow_frame], taken before a payload is buffered. *)
+let reject_early c =
+  let h = c.header in
+  let message (opcode : Websocket_frame.opcode) len =
+    match opcode with
+    | Text when not c.started -> 0
+    | Binary when c.started -> if len = Protocol.frame_bytes then 0 else 1003
+    | Text | Binary | Continuation | Close | Ping | Pong | Other _ -> close_protocol_error
+  in
+  match Websocket_frame.opcode_of_int h.opcode, c.fragments with
+  | (Ping | Pong | Close), _ -> 0
+  | ((Text | Binary) as opcode), None when h.fin -> message opcode h.payload_len
+  | (Text | Binary), None ->
+    if h.payload_len > max_message_bytes then close_message_too_big else 0
+  | Continuation, Some (opcode, _, len) ->
+    let len = len + h.payload_len in
+    if len > max_message_bytes
+    then close_message_too_big
+    else if h.fin
+    then message opcode len
+    else 0
+  | (Text | Binary), Some _ | Continuation, None | Other _, _ -> close_protocol_error
+;;
+
+let on_frame c buf ~pos =
+  let h = c.header in
+  let mask_pos = pos - 4 in
+  if h.opcode = 2 && h.fin && c.started && Option.is_none c.fragments
+  then Session.on_binary c.session buf ~pos ~len:h.payload_len ~mask_pos
+  else
+    on_slow_frame
+      c
+      ~fin:h.fin
+      (Websocket_frame.opcode_of_int h.opcode)
+      (Websocket_frame.unmask_to_string buf ~pos ~len:h.payload_len ~mask_pos)
+;;
+
+let receive_loop c ~reader =
+  let handle_chunk =
+    Websocket_frame.handle_chunk
+      c.header
+      ~on_frame:(on_frame c)
+      ~reject_early:(fun () -> reject_early c)
+      ~wait:(fun () -> Writer.flushed_or_failed_unit c.writer)
+  in
+  match%bind Reader.read_one_chunk_at_a_time reader ~handle_chunk with
+  | `Stopped code -> close_session c ~code
+  | `Eof | `Eof_with_unconsumed_data _ ->
     Pipe.close c.outbound_writer;
     return ()
-  | `Error _ -> protocol_close ()
-  | `Ok frame ->
-    (match frame.opcode, c.fragments with
-     (* Control frames may be interleaved with a fragmented message (RFC 6455 §5.4);
-        [Websocket_frame.read] already rejects fragmented or oversized control frames. *)
-     | Ping, _ ->
-       let%bind () =
-         Websocket_frame.write c.writer (Websocket_frame.pong frame.payload)
-       in
-       continue ()
-     | Pong, _ -> continue ()
-     | Close, _ -> close_session c ~code:1000
-     | (Text | Binary), None when frame.fin ->
-       on_message c frame.opcode frame.payload ~continue
-     | (Text | Binary), None ->
-       let len = String.length frame.payload in
-       if len > max_message_bytes
-       then close_session c ~code:close_message_too_big
-       else (
-         c.fragments <- Some (frame.opcode, [ frame.payload ], len);
-         continue ())
-     | Continuation, Some (opcode, parts, len) ->
-       let len = len + String.length frame.payload in
-       if len > max_message_bytes
-       then close_session c ~code:close_message_too_big
-       else if frame.fin
-       then (
-         c.fragments <- None;
-         on_message c opcode (String.concat (List.rev (frame.payload :: parts))) ~continue)
-       else (
-         c.fragments <- Some (opcode, frame.payload :: parts, len);
-         continue ())
-     (* A new data frame mid-message, a continuation with nothing to continue, or a
-        reserved opcode. *)
-     | (Text | Binary), Some _ | Continuation, None | Other _, _ -> protocol_close ())
 ;;
 
 let run ~config ~inference ~reader ~writer =
@@ -112,29 +149,25 @@ let run ~config ~inference ~reader ~writer =
   let session = Session.create ~config ~inference ~outbound:outbound_writer in
   let c =
     { session
-    ; reader
     ; writer
     ; outbound_writer
+    ; header = Websocket_frame.create_header ()
     ; started = false
     ; close_sent = false
     ; fragments = None
     }
   in
   let writer_done = writer_loop ~outbound_pipe:outbound_reader c in
-  (* The flush loop is not awaited: it can be mid-sleep (<= flush interval) or
-     mid-inference (<= request timeout) when the socket closes, and holding the TCP
-     connection open for that defeats a prompt close. It observes the closed outbound pipe
-     on its own, drops any result, and closes its inference connection. *)
+  (* Not awaited: waiting on a mid-sleep or mid-inference flush loop would delay the close. *)
   don't_wait_for (Session.run_flush_loop session);
-  (* If the receive loop raises (e.g. Tcp.Server closed the fds after the peer vanished),
-     still close the outbound pipe: that is what stops the writer and flush loops and
-     releases the session's inference connection. *)
+  (* Close the outbound pipe even if the receive loop raises; that stops the writer and
+       flush loops. *)
   let recv_done =
     Monitor.protect
       ~finally:(fun () ->
         Pipe.close outbound_writer;
         return ())
-      (fun () -> receive_loop c)
+      (fun () -> receive_loop c ~reader)
   in
   Deferred.all_unit [ recv_done; writer_done ]
 ;;

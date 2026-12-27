@@ -1,13 +1,3 @@
-//! Process configuration, read once from the environment at startup.
-//!
-//! Mirrors the env contract every gateway in this benchmark shares
-//! (`PORT`, `INFERENCE_URL`, `CPU_PASSES`, `MODEL_DELAY_MS`,
-//! `FLUSH_INTERVAL_MS`, `FLUSH_PHASE_JITTER_MS`). `INFERENCE_HTTP_CLIENTS`
-//! sizes the shared inference connection pool on the inference thread.
-//! `WORKER_THREADS` is accepted for compose/Helm symmetry but unused: the
-//! topology is fixed at two threads (a WebSocket epoll loop + a dedicated
-//! inference epoll loop), not a tunable worker count.
-
 use std::env;
 use std::time::Duration;
 
@@ -17,26 +7,14 @@ pub const REASON_NEED_START: &str = "first message must be start";
 pub const REASON_TEXT_AFTER_START: &str = "expected binary PCM frames after start";
 pub const REASON_BAD_FRAME_SIZE: &str = "expected 640 byte PCM frame";
 
-/// Per-request inference budget, matching rust-axum's reqwest client so
-/// the comparison isolates the runtime, not the timeout policy.
 pub const INFERENCE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Listen backlog. The loadgen opens every session within a ~1 s spread,
-/// so the default queue overflows and the kernel drops SYNs (client-side
-/// connect timeouts) before steady state. A deep queue absorbs the burst.
+/// Deep listen backlog to absorb the loadgen's connect burst.
 pub const LISTEN_BACKLOG: i32 = 8192;
 
 const DEFAULT_PORT: u16 = 10000;
 const DEFAULT_INFERENCE_URL: &str = "http://inference-server:9000";
-/// Shared inference connection pool size. Matches rust-axum's default so
-/// the comparison isolates the runtime, not the transport fan-out; one
-/// pooled HTTP/1.1 socket per *in-flight* request rather than one per
-/// gateway connection keeps the single event loop's fd count bounded.
-// HTTP/1.1 has no request multiplexing, so a pooled socket serves one
-// request at a time: steady-state slots-in-use ≈ sessions × request-RT.
-// A too-small pool exhausts under load (skipped flushes → oldest-frame
-// latency blows up). 2048 covers the measured envelope while still being
-// far below one-socket-per-session's fd fan-out.
+/// Shared pool size; HTTP/1.1 sockets serve one request at a time.
 const DEFAULT_INFERENCE_CLIENTS: usize = 2048;
 const DEFAULT_CPU_PASSES: u32 = 4;
 const DEFAULT_MODEL_DELAY_MS: u64 = 75;
@@ -46,11 +24,8 @@ const DEFAULT_FLUSH_PHASE_JITTER_MS: u64 = 0;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
-    /// `host:port` of the inference server (for the non-blocking TCP
-    /// connect and DNS re-resolution on redial).
     pub inference_host: String,
     pub inference_port: u16,
-    /// Request path, e.g. `/infer`.
     pub inference_path: String,
     pub inference_clients: usize,
     pub cpu_passes: u32,
@@ -84,8 +59,6 @@ impl Config {
     }
 }
 
-/// Extract `(host, port)` from an `http://host:port[/...]` URL. Only the
-/// cleartext-HTTP shape this benchmark uses is supported.
 fn parse_authority(url: &str) -> (String, u16) {
     let rest = url.strip_prefix("http://").unwrap_or(url);
     let authority = rest.split('/').next().unwrap_or(rest);

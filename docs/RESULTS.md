@@ -1,0 +1,127 @@
+# Results in detail
+
+The short version is in the [README](../README.md). How it was measured is in [METHODOLOGY.md](METHODOLOGY.md). The evidence behind each claim, with how sure it is, is in [research/findings.md](research/findings.md).
+
+## Full table
+
+Concurrent WebSocket sessions held inside the [SLO](METHODOLOGY.md#the-slo-what-passing-means). The multiplier is 2 vCPU over 1 vCPU.
+
+| Runtime | How it is written | 1 vCPU | 2 vCPU | LoC | Runs |
+|---|---|---:|---:|---:|---|
+| Rust, two `mio` threads, no async runtime | epoll event loops, agent-written | **11400** | ≥ 12400 (harness limit) | 948 | [runs](../services/rust-sync/BENCHMARK.md) |
+| OCaml 5.4, no Async (the OxCaml row's source, stock compiler) | epoll event loop, agent-written | 9700 | — | 985 | [runs](../services/ocaml-epoll/BENCHMARK.md) |
+| [OxCaml](https://oxcaml.org/), no Async | epoll event loop, agent-written | 9600 | — | 980 | [runs](../services/ocaml-oxcaml-epoll/BENCHMARK.md) |
+| C++23 + [uWebSockets](https://github.com/uNetworking/uWebSockets) | epoll event loop (the library's) | 8700 | ≥ 12600 (harness limit) | 1303 | [runs](../services/cpp23-uwebsockets/BENCHMARK.md) |
+| Rust + [Axum](https://github.com/tokio-rs/axum) / Tokio | async tasks | 7400† | 10800† (1.46×) | 617 | [runs](../services/rust-axum/BENCHMARK.md) |
+| OxCaml + Async | async tasks, one thread | 6400† | — | 1930 | [runs](../services/ocaml-oxcaml/BENCHMARK.md) |
+| TypeScript on [Bun](https://bun.sh/) | event loop (the runtime's), callbacks | 5900 | not measured | 932 | [runs](../services/typescript-bun/BENCHMARK.md) |
+| OCaml 5.4 + Async | async tasks, one thread | 5900† | — | 1039 | [runs](../services/ocaml-websocket-async/BENCHMARK.md) |
+| Go + `net/http` | goroutines | 5700† | 6900† (1.21×) | 802 | [runs](../services/go-nethttp/BENCHMARK.md) |
+| Java 25 + [Helidon Níma](https://helidon.io/) | virtual threads | 3700† | 7200† (1.95×) | 1013 | [runs](../services/java-helidon-nima/BENCHMARK.md) |
+| Scala 3 + [Apache Pekko](https://pekko.apache.org/) | actors (Pekko, with streams) | 2000 | 2800 (1.40×) | 846 | [runs](../services/scala-pekko/BENCHMARK.md) |
+| CPython 3.15t free-threaded + FastAPI / Granian | async tasks | 1700 | 3000 (1.76×) | 597 | [runs](../services/python-fastapi/BENCHMARK.md) |
+| CPython 3.15 (GIL) + FastAPI / Granian | async tasks | 1700 | 3000 (1.76×) | 597 | [runs](../services/python-fastapi/BENCHMARK.md) |
+| Elixir + Phoenix / [Bandit](https://github.com/mtrudel/bandit) | actors (BEAM processes) | 1700 | 2900 (1.71×) | 801 | [runs](../services/elixir-phoenix/BENCHMARK.md) |
+
+How to read it:
+
+- "How it is written" is the strategy, not the runtime. On Linux every server here ends up on epoll. What differs is whether the server's own code runs as callbacks on the event loop, or a runtime such as Tokio, OCaml's Async or Go's scheduler runs tasks, goroutines, threads or actors on top of it.
+- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
+- Each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
+- "≥" rows are lower bounds: above about 12,500 sessions the load generator, not the server, ends the measurement.
+- "—" means a single event loop that can't use a second core.
+- Another workload was idling on the node during the run, so by the harness's own rules these are exploratory, not final.
+
+## The rows that depend on a setting
+
+Five rows (†) use the same code at a changed deployment setting. Each was found by changing that one setting on the same image.
+
+| Server | Setting | With the default | In the table |
+|---|---|---|---|
+| Rust + Axum / Tokio | connections to the model: default 512, table 16 | 6,400 at 1 vCPU, 11,800 at 2 | 7,400 and 10,800 |
+| Go + `net/http` | connections to the model: default 4, table 16 | 4,800 and 5,900 | 5,700 and 6,900 |
+| Java 25 + Helidon Níma | carrier threads for virtual threads: default one per core, table two per core | 3,400 and 5,900 | 3,700 and 7,200 |
+| OxCaml + Async | Async's per-cycle scheduler limits, raised | 2,800 | 6,400 |
+| OCaml 5.4 + Async | Async's per-cycle scheduler limits, raised | 2,600 | 5,900 |
+
+- For async Rust the better value flips with size: 16 connections win on one core and lose on two. A third value, 64, sits between them at 2 vCPU (11,200) and below 7,400 at 1 vCPU.
+- Java on the default drops sessions in bursts above its edge. More carrier threads than cores removes that; why is still a hypothesis.
+- Tried and found not to matter: Elixir's connection pool (512 against 16), C++'s connections (32, 128, 512), Java's HTTP client count (64 against 16).
+
+## The styles, and why the agent-written loop wins
+
+- **epoll** is the Linux call that tells a program which of its thousands of sockets have data waiting. Every server here uses it, directly or through its runtime.
+- **Event loop (run loop):** one thread asks epoll what is ready, runs a short callback for each ready socket, and asks again. Nothing may block, and a connection's state is a plain struct the callback updates.
+- **Async tasks:** each connection is written as straight-line code with `await` points, which the compiler turns into a state machine. A runtime (Tokio, OCaml's Async, asyncio) owns the event loop and resumes the right task when its socket or timer is ready.
+- **User-space threads** (goroutines, Java virtual threads, BEAM processes): each connection looks like its own blocking thread with its own stack, and the runtime parks it when it would block and runs thousands of them on a few kernel threads. Actors add a mailbox to each.
+
+Why do the agent-written loops hold more? epoll itself adds nothing, since every server is on it: the difference is what sits between epoll and the server's code. Each client sends 50 frames a second, so 11,400 clients is 570,000 frames a second on one core, about 1.75 µs per frame for everything. We profiled three Rust servers that share a WebSocket parsing library, each within 400 clients of its edge; the first is the async server as it stood until 2026-12-19, kept here because the rewrite is the experiment:
+
+| Rust server, 1 vCPU | Edge | Per frame | In system calls | Outside them | Receive calls per frame |
+|---|---:|---:|---:|---:|---:|
+| Async (Tokio), two tasks per session (replaced) | 6100 | 3.3 µs | 1.5 | 1.8 | 0.90 |
+| Async (Tokio), one task per session (the row above) | 7400 | 2.7 µs | 1.3 | 1.4 | 0.61 |
+| Agent-written loop (`mio`) | 11400 | 1.8 µs | 1.2 | 0.6 | 0.29 |
+
+- A quarter of the original gap was the agent's code, not async: the rewrite keeps Tokio, axum and the same settings but runs one task per session, with no per-frame channel check or lock, and holds 21% more.
+- What remains is 1.5×, and nearly all of it is outside the kernel: 0.8 µs more work per frame, the largest named parts being Tokio's readiness checks, timer polls and wake-ups and axum's WebSocket layer.
+- The agent-written loop also batches best: pushed to its edge it reads 3.4 frames per receive call.
+- At the same 6,000 clients the first and last rows use nearly the same CPU (1.0 and 0.9 core), so the difference is in how each behaves when pushed.
+
+We collected one profile per row. The Rust server using `mio` also uses a second thread and HTTP/1.1 to the model, so we can’t isolate those effects.
+
+## Does the 1 → 2 vCPU step predict 4 vCPU?
+
+![Sessions at 1, 2 and 4 vCPU against the Amdahl curve through the first two points](scaling-to-4-vcpu.png)
+
+Six servers were run at 4 vCPU on the same images (2026-12-18) to test the curve that their first two points imply.
+
+- **The curve is a rough guide at best.** It was within 16% for Elixir (+16%) and both Pythons (−1%, +7%), and far under for Scala (+57%) and Go (at least +62%), whose 2-vCPU point is the low one.
+- **Go's 2-vCPU number is a dip, not a limit:** 5700 → 6900 → at least 12500. It fails at 2 vCPU using about 1.3 of 2 cores; at 4 vCPU the load generator gives out first. Cause not isolated.
+- **Free-threading doesn't pay at any size here:** the GIL build (four worker processes) holds 5200 at 4 vCPU against 4800 for the free-threaded build (four threads); they tie at 1 and 2 vCPU.
+- **Java lands 19% under its curve** (11000) because its 3 GiB heap, sized for one core, runs out; past that it sheds most sessions.
+- Per vCPU, 4 vCPU delivers 69–76% of what 1 vCPU does for the five with a confirmed edge, so scaling out still beats scaling up.
+- Not run at 4 vCPU: Async Rust and C++ (beyond what the harness can drive) and the two-thread Rust build.
+
+## Takeaways
+
+![Code review doubled OxCaml's capacity, raising scheduler limits more than doubled both OCaml Async results, and fixing DNS lookups raised Bun from 3,900 to 5,900 streams.](what-moved-the-numbers.png)
+
+- **The harness mattered more than any server tweak, three times over.** After the load generator's own overhead was fixed, every ceiling rose by 8–102%; the node's k3s was upgraded in the same step, so how much of that is the fix is not known. The load generator was also looking up the server's name for every session, and the occasional slow lookup failed runs: on the same image Bun went from 3,900 to 5,900 once it connected by address. And above about 12,500 clients the load generator, not the server, still ends the measurement. A benchmark's harness has to be faster than its fastest system under test.
+- **An agent's first working server is a floor, not a measurement of the language.** A code review of every server (agents reviewing, other agents checking the fixes) doubled OxCaml on epoll (4,800 → 9,600), took the two-thread Rust build from 7,500 to 11,400, and reordered the top of the table. The reviewers' estimates of the gain were inside their own range for 3 of 12 servers: reading code finds what is wasteful, not what it costs. And the review did not find everything: a profile later pointed at the async Rust server's session loop, and rewriting it was worth another 21% (6,100 → 7,400).
+- **Settings are part of the implementation.** Five servers moved on one deployment setting with no code change: the two OCaml + Async builds 2.3× on Async's scheduler limits, Go +19% and async Rust +16% on the number of connections to the model, Java +9% on carrier threads. The best value can flip with size: async Rust's 16 connections beat its default 512 on one core and lose to it on two (10,800 against 11,800). The table ranks implementation plus deployment, not languages.
+- **Passing tests said nothing about capacity.** A Java fix passed its unit tests, mutation tests and the protocol conformance suite, then dropped clients in bursts on the cluster. Three plausible explanations (the garbage collector, DNS, the socket poller) were each ruled out by one cheap run, because the harness records both ends of every request; what removed the bursts was a JDK setting, more carrier threads than cores for virtual threads. Why that works is still a hypothesis.
+- **Overload is unspecified, and it shows.** The protocol says nothing about falling behind, so only 3 of 14 servers shed load; four of the others were killed for memory past their edge.
+
+## Lines of code
+
+![Sessions at 1 vCPU against lines of code](loc-vs-capacity.png)
+
+Counted by [`scripts/loc_count.py`](../scripts/loc_count.py), run on the current tree.
+
+| Server | Lines counted | All production lines | Files |
+|---|---:|---:|---:|
+| Python + FastAPI | 597 | 597 | 11 |
+| Rust + Axum / Tokio | 617 | 617 | 6 |
+| Elixir + Phoenix | 801 | 801 | 18 |
+| Go + `net/http` | 802 | 802 | 7 |
+| Scala 3 + Pekko | 846 | 846 | 10 |
+| TypeScript on Bun | 932 | 932 | 7 |
+| Rust, two `mio` threads | 948 | 1,421 | 12 |
+| OxCaml, epoll | 980 | 2,113 | 25 |
+| OCaml 5.4, epoll | 985 | 2,118 | 26 |
+| Java 25 + Helidon Níma | 1,013 | 1,013 | 17 |
+| OCaml 5.4 + Async | 1,039 | 1,572 | 29 |
+| C++23 + uWebSockets | 1,303 | 1,303 | 14 |
+| OxCaml + Async | 1,930 | 2,470 | 35 |
+
+- Production code only: no tests, comments, docstrings or blank lines.
+- To compare like with like, the count leaves out whole files that rebuild something other servers get from a library or their runtime: the WebSocket protocol, HTTP/1.1, JSON primitives, the event loop. That applies to the four OCaml servers and to Rust on `mio`; the file list is `INFRA` in the script.
+- OxCaml + Async includes a 581-line diagnostics module that is off in every measured deployment.
+- The code was tidied after the measurement without changing behaviour, so it is not byte-for-byte what was measured.
+
+## Earlier runs
+
+- Per-server notes: the `BENCHMARK.md` in each directory under [`services/`](../services) has the current result, what it fails on, and how the number moved. The run-by-run tables they were cut from are in [research/archive/benchmark-notes/](research/archive/benchmark-notes).
+- The table, takeaways and run history from before the code review ("run10", 2026-12-16, and earlier): [research/archive/RESULTS-run10.md](research/archive/RESULTS-run10.md).
+- The research log, with every measurement in order: [research/LOG.md](research/LOG.md).

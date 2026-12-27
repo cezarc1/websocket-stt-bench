@@ -1,5 +1,4 @@
-// cert-err33-c: on macOS arm64 doctest's CHECK expands DOCTEST_BREAK_INTO_DEBUGGER
-// to an unchecked `raise(SIGTRAP)`; the hit is in the macro, not in this file.
+// doctest's CHECK trips cert-err33-c on macOS arm64 (macro expansion).
 // NOLINTBEGIN(cert-err33-c)
 #include "doctest/doctest.h"
 
@@ -67,9 +66,6 @@ TEST_CASE("PartialMessage encodes with stable wire shape") {
     const auto err = glz::write<stt::WIRE_JSON>(partial, out);
     CHECK_FALSE(err);
 
-    // We don't assert on exact whitespace — that's Glaze's choice — but the
-    // type literal and the inflight_model_jobs zero must both be present
-    // because they're the wire-shape contract with the load generator.
     CHECK(out.contains("\"type\":\"partial\""));
     CHECK(out.contains("\"oldest_frame_seq\":1"));
     CHECK(out.contains("\"newest_frame_seq\":5"));
@@ -98,8 +94,7 @@ TEST_CASE("ErrorMessage preserves null for absent optionals") {
     std::string out;
     const auto err = glz::write<stt::WIRE_JSON>(msg, out);
     CHECK_FALSE(err);
-    // The other gateways serialise absent optionals as `null` rather than
-    // dropping the key entirely — the loadgen and analyzer rely on that.
+    // Absent optionals serialize as null, not a dropped key; the loadgen relies on that.
     CHECK(out.contains("\"inference_elapsed_ms\":null"));
     CHECK(out.contains("\"inference_status\":null"));
     CHECK(out.contains("\"retryable\":true"));

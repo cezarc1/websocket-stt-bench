@@ -1,20 +1,3 @@
-"""Free-threading scaling experiment for compute_stub.
-
-Measures throughput of N concurrent ThreadPoolExecutor workers each
-running compute_stub on a fixed set of frames. Run twice — once under
-the default 3.15.2t (no GIL), once with `python -X gil=1` — to A/B the
-no-GIL build's headline feature on this exact workload.
-
-Run via:
-    just py-bench-threading
-
-Output is plain text (workers, calls/sec, scaling factor vs workers=1)
-because we want a tee-able artifact — pyperf's JSON is overkill for
-this comparison.
-"""
-
-from __future__ import annotations
-
 import os
 import sys
 import threading

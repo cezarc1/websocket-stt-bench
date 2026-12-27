@@ -1,86 +1,33 @@
-# Go / net-http Benchmark Notes
+# Go + `net/http`: benchmark notes
 
-## 2026-11-04 run9 (fixed loadgen; current README numbers)
+Goroutines. The numbers for every server are in [docs/RESULTS.md](../../docs/RESULTS.md), and how they are measured is in [docs/METHODOLOGY.md](../../docs/METHODOLOGY.md).
 
-Same node, pod shape, pinning, gateway images (`colocated-rerun`) and SLO as the 2026-11-02/03 runs below; the load generator is the fixed one (`loadgen:harness-7cf15e8`: 4 KiB WebSocket read buffer instead of tungstenite's 128 KiB, which it zero-filled on every read attempt; `TCP_NODELAY` on; harness-integrity verdicts). The old loadgen's own overhead was charged to the gateway as latency, so every earlier ceiling in this file is understated. One full pass: in-cluster conformance on all 13 gateways, then every 1-vCPU and 2-vCPU sweep (`scripts/bench/homelab/full-pass.sh`). At every passing point every partial was verified and loadgen send-lag p99 stayed ≤ 5 ms; every sweep was bounded by the gateway. Single pass, so read each ceiling as ±1 step. Raw logs: `results/homelab/run9-full/` (gitignored).
+## Current result
 
-| Pass | vCPU | Confirmed | First solid fail | Borderline | Fail reason at first solid fail | Gateway cores at that fail |
-|---|---:|---:|---:|---|---|---:|
-| run9 | 1 | **3250** | 3400 | 3350 (1/2 pass) | `newest_p50=216>200;newest_p95=358>350;oldest_p50=1208>1200` | 1.00 |
-| run9 | 2 | **4400** | 4500 | — | `newest_p95=379>350` | 1.42 |
+Measured 2026-12-17 and 18 on one pinned k3s node (i9-13900F) with harness v2. "Holds" is the highest load that passed twice with a fail above it; read it as ±1–2 search steps.
 
-At 2 vCPU the gateway again fails newest p95 at about 1.42 of 2 cores with no throttling (same shape as run3/run4; cause not isolated).
+| vCPU | Setting | Holds | First fail | Fails on | Server CPU at the fail |
+|---:|---|---:|---:|---|---:|
+| 1 | 16 connections to the model (`INFERENCE_HTTP_CLIENTS=16`), the published row | **5,700** | 5,800 | newest-frame p95 | 1.00 of 1 |
+| 2 | 16 connections | **6,900** | 7,000 | error rate and latency | 1.30 of 2 |
+| 1 | default, 4 connections | 4,800 | 5,000 | newest-frame p50 and p95 | 1.00 of 1 |
+| 2 | default, 4 connections | 5,900 | 6,000 | newest-frame p95 | 1.25 of 2 |
 
-## 2026-11-02/03 homelab runs (co-located, pinned, correctness-verified)
+- The published row uses a changed setting, not changed code: 16 connections to the model instead of the default 4 adds about 17%.
+- The 2-vCPU number is a dip, not a limit. The server fails there while using 1.3 of its 2 cores, and at 4 vCPU it holds at least 12,500, where the load generator gives out. The cause is not isolated; running the simulator as a single replica did not explain it.
+- It never sheds load when it falls behind.
 
-One k3s node (i9-13900F); gateway pinned to P-cores 0,2 with a 1- or 2-vCPU quota and 4 GiB, loadgen on 4-11 (8 Tokio workers), inference on 12-15. Two independent full passes (run3, run4) after in-cluster conformance on the same images, plus targeted re-runs where listed (run5: C++ 2 vCPU; run6: OCaml 2 vCPU; run7: re-measured with the step-down sweep fix); the README reports the lowest confirmed value. "Confirmed" = every repeat passed (≥2/2) and the next step failed. Raw logs: `results/homelab/` (gitignored).
+Result files: `results/homelab/v2/` under `review-fixes-edge3` (16 connections) and `go-go-slab` (default)` (not tracked).
 
-| Pass | vCPU | Confirmed | First solid fail | Borderline | Fail reason at first solid fail | Gateway cores at that fail |
-|---|---:|---:|---:|---|---|---:|
-| run3 | 1 | **2500** | 2600 | — | `newest_p50=275>200;newest_p95=477>350;oldest_p50=1260>1200` | 1.00 |
-| run4 | 1 | **2500** | 2600 | — | `newest_p50=276>200;newest_p95=503>350;oldest_p50=1260>1200` | 1.00 |
-| run3 | 2 | **3100** | 3200 | — | `newest_p50=203>200;newest_p95=409>350` | 1.41 |
-| run4 | 2 | **3050** | 3100 | — | `newest_p95=360>350` | 1.39 |
+## How the number moved
 
-At 2 vCPU (`GOMAXPROCS=2`) the gateway fails the newest-p95 gate while using about 1.4 of its 2 cores with no CFS throttling; host `/proc/stat` on cores 0,2 confirms they are not saturated. The cause (scheduler, GC or lock contention) was not isolated.
+| When | What changed | 1 vCPU | 2 vCPU |
+|---|---|---:|---:|
+| 2026-10-28 | two nodes, model simulator across the LAN | 2,500 | 3,900 |
+| 2026-11-02/03 (run3, run4) | one pinned node | 2,500 | 3,050–3,100 |
+| 2026-11-04 (run9) | load generator fixed (it had been adding latency) | 3,250 | 4,400 |
+| 2026-12-16 (run10) | harness v2: record, then judge offline | 3,200 | 4,400 |
+| 2026-12-17 | after its review fixes, default 4 connections | 4,800 | 5,900 |
+| 2026-12-18 | 16 connections | **5,700** | **6,900** |
 
-## 2026-10-28 homelab re-run (split nodes, correctness-verified)
-
-Split nodes: gateway + loadgen on node `cezar-4090`, one 6-CPU inference replica on node `2080` across the LAN; images tagged `gateway-fixes`. Every measured partial was verified client-side (exact stub values + per-session frame continuity) and `correctness_errors` was 0 on every point below. Same harness (`scripts/bench/run_point.sh`: 10 s warmup, 45 s measured, 30 s ramp, 1000 ms spread) and SLO; confirmed = 2/2 passes. Not directly comparable with the earlier single-node sections below, which are kept as history (see the README note).
-
-| Shape | Result | Bottleneck |
-|---|---:|---|
-| 1 vCPU / 2 GiB | 2500 confirmed (2/2) ↔ 2600 first fail | latency |
-| 2 vCPU / 2 GiB | 3900 confirmed (2/2) ↔ 4000 first fail | newest-p50 latency |
-
-Gateway fix on this branch: messages larger than 8 KiB were closed with 1009; they now get 1003 (binary) / 1002 (text). Built with Go 1.26.10.
-
-| Sessions | Result | Newest p50 / p95 | Oldest p50 / p95 |
-|---:|---|---:|---:|
-| 1 vCPU: 2500 | pass, confirmed (2/2) | 180-190 / 308-341 ms | 1163-1177 / 1268-1306 ms |
-| 1 vCPU: 2600 | fail, newest + oldest p50/p95 | 362 / 726 ms | 1341 / 1737 ms |
-| 2 vCPU: 3900 | pass, confirmed (2/2) | 154-157 / 260 ms | 1137-1140 / 1228 ms |
-| 2 vCPU: 4000 | fail, newest p50 | 202 / 342 ms | 1186 / 1318 ms |
-
-## Summary (earlier single-node runs)
-
-| Shape | Result | Bottleneck |
-|---|---:|---|
-| 1 vCPU / 2 GiB | 2500 upper bound | CPU/latency |
-| 2 vCPU / 2 GiB | 4000 upper bound | CPU/latency |
-
-Go lands in the Rust-adjacent operational tier: mature standard server stack, explicit h2c inference transport, and simple horizontal deployment.
-
-## Implementation Shape
-
-Raw production size: 893 LOC across 6 files.
-
-The gateway uses `net/http`, `coder/websocket`, a one-token channel for the inflight invariant, `goccy/go-json` with strict decoding at WebSocket and inference boundaries, and an explicit h2c inference client built on `golang.org/x/net/http2`. The implementation is a little larger because the session core is split for unit testing instead of hiding protocol behavior inside the HTTP handler.
-
-## Capacity Evidence
-
-All k3s runs use 1000 ms flush cadence, 10 s warmup, 45 s measured, 30 s ramp, and 1000 ms session-start spread.
-
-**1 vCPU / 2 GiB** — bracketed 2500 pass ↔ 2600 first fail. Artifacts were under `results/go-nethttp-1vcpu-2gib-20260511/`.
-
-| Sessions | Result | Newest p50 / p95 | Oldest p50 / p95 | Flush lateness p50 / p95 |
-|---:|---|---:|---:|---:|
-| 2000 | pass | 119 / 160 ms | 1099 / 1141 ms | 0.008 / 0.723 ms |
-| 2500 | pass | 161 / 240 ms | 1143 / 1215 ms | 0.010 / 3.959 ms |
-| 2600 | fail, newest + oldest p50 | 262 / 443 ms | 1246 / 1439 ms | 0.011 / 5.467 ms |
-| 2650 | fail, latency | 344 / 721 ms | 1324 / 1730 ms | 0.012 / 7.499 ms |
-| 2700 | fail, latency | 350 / 811 ms | 1335 / 1877 ms | 0.012 / 8.719 ms |
-| 2750 | fail, 20 inference errors | 348 / 846 ms | 1337 / 1927 ms | 0.012 / 8.887 ms |
-| 3000 | fail, 703 inference errors | 538 / 1254 ms | 1554 / 2601 ms | 0.012 / 6.395 ms |
-
-The 2750 and 3000 points later fail on inference timeouts, but the balanced realtime SLO first fails at 2600 on newest p50/p95 and oldest p50.
-
-**2 vCPU / 2 GiB** — bracketed 4000 pass ↔ 4050 first fail. Artifacts were under `results/go-nethttp-2vcpu-2gib-20260511/`.
-
-| Sessions | Result | Newest p50 / p95 | Oldest p50 / p95 | Flush lateness p50 / p95 |
-|---:|---|---:|---:|---:|
-| 3500 | pass | 120 / 160 ms | 1099 / 1145 ms | 0.009 / 0.684 ms |
-| 4000 | pass | 190 / 317 ms | 1176 / 1275 ms | 0.012 / 3.151 ms |
-| 4050 | fail, newest p50 | 203 / 342 ms | 1190 / 1307 ms | 0.012 / 3.897 ms |
-| 4100 | fail, newest + oldest p50 | 222 / 376 ms | 1209 / 1355 ms | 0.013 / 4.603 ms |
-| 4250 | fail, latency | 333 / 571 ms | 1305 / 1561 ms | 0.014 / 5.775 ms |
+Each harness change moved every server, so compare rows only within one harness. The run-by-run tables and latencies behind the rows before the code review are in the [archived notes](../../docs/research/archive/benchmark-notes/go-nethttp.md).

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"time"
 
 	json "github.com/goccy/go-json"
 )
@@ -20,30 +19,19 @@ const (
 type ErrorStage string
 
 const (
-	StageWebsocketReceive       ErrorStage = "websocket_receive"
-	StageBatchFlush             ErrorStage = "batch_flush"
 	StageInferenceRequest       ErrorStage = "inference_request"
 	StageInferenceResponseParse ErrorStage = "inference_response_parse"
-	StageWebsocketSend          ErrorStage = "websocket_send"
 )
 
 type ErrorKind string
 
 const (
 	KindTimeout         ErrorKind = "timeout"
-	KindPoolTimeout     ErrorKind = "pool_timeout"
 	KindHTTP5xx         ErrorKind = "http_5xx"
 	KindHTTP429         ErrorKind = "http_429"
 	KindConnectionReset ErrorKind = "connection_reset"
 	KindParseError      ErrorKind = "parse_error"
-	KindSendError       ErrorKind = "send_error"
 )
-
-type Frame struct {
-	Seq        uint64
-	Payload    []byte
-	ReceivedAt time.Time
-}
 
 type Prediction struct {
 	RMS           float64 `json:"rms"`
@@ -160,14 +148,11 @@ func NewPartialMessage(
 	}
 }
 
-// MarshalPartialMessage rounds message in place, then encodes it. Taking a
-// pointer avoids copying the 128-byte struct on every partial.
 func MarshalPartialMessage(message *PartialMessage) ([]byte, error) {
 	message.FlushLatenessMS = RoundMillis(message.FlushLatenessMS)
 	return json.Marshal(message)
 }
 
-// MarshalErrorMessage rounds message in place, then encodes it.
 func MarshalErrorMessage(message *ErrorMessage) ([]byte, error) {
 	message.OldestAgeMS = RoundMillis(message.OldestAgeMS)
 	message.NewestAgeMS = RoundMillis(message.NewestAgeMS)

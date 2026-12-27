@@ -1,29 +1,12 @@
-//! Wire types for the shared `/ws/stt` protocol.
-//!
-//! Implemented to the black-box contract (CLAUDE.md "Shared protocol
-//! contract" + `loadgen/rust/src/protocol.rs`), not by copying another
-//! gateway's internals. Both boundaries are strict: unknown fields are
-//! rejected, mirroring serde `deny_unknown_fields` / Pydantic
-//! `extra="forbid"` used by the other runtimes.
-
 use serde::{Deserialize, Serialize};
 
-/// First client message. Must parse as `{"type":"start"}`.
-///
-/// `deny_unknown_fields` is intentionally *not* set: serde silently
-/// ignores it on internally-tagged enums, and the canonical contract type
-/// (`loadgen/rust/src/protocol.rs::StartMessage`) is the same shape with
-/// the same quirk. Matching the reference's leniency on extra fields is a
-/// black-box-substitutability requirement, not an oversight — the
-/// `invalid start` case the conformance harness exercises is non-JSON /
-/// wrong-`type`, both of which still fail to parse here.
+/// Extra fields are accepted on purpose: the reference contract type has the same leniency.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StartMessage {
     Start,
 }
 
-/// Inference server `/infer` response envelope.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InferResponse {
@@ -35,9 +18,6 @@ pub struct InferResponse {
     pub audio_bytes: u64,
 }
 
-/// Server → client success frame. Field set and `type` tag are fixed by
-/// the contract; the loadgen computes latency curves from
-/// `oldest_frame_seq`/`newest_frame_seq`/`flush_lateness_ms`.
 #[derive(Debug, Serialize)]
 pub struct PartialMessage {
     #[serde(rename = "type")]
@@ -68,9 +48,7 @@ pub enum ErrorStage {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     Timeout,
-    // serde's snake_case strips the underscore before digits
-    // (`Http5xx` → `"http5xx"`); rename to the wire spelling the other
-    // runtimes use.
+    // Wire spelling is `http5xx`; serde snake_case would insert an underscore.
     #[serde(rename = "http_5xx")]
     Http5xx,
     #[serde(rename = "http_429")]
@@ -79,8 +57,6 @@ pub enum ErrorKind {
     ParseError,
 }
 
-/// Server → client diagnostic frame emitted when a flush batch can't be
-/// served. The connection stays open; later flushes resume normally.
 #[derive(Debug, Serialize)]
 pub struct ErrorMessage {
     #[serde(rename = "type")]
@@ -116,9 +92,6 @@ mod tests {
 
     #[test]
     fn start_rejects_non_json_and_wrong_type() {
-        // The two shapes the `invalid start` conformance case actually
-        // exercises. Extra fields are accepted on purpose — see the
-        // `StartMessage` doc comment (matches the reference contract).
         assert!(serde_json::from_str::<StartMessage>("not json").is_err());
         assert!(serde_json::from_str::<StartMessage>(r#"{"type":"begin"}"#).is_err());
         assert!(serde_json::from_str::<StartMessage>(r#"{"type":"start","x":1}"#).is_ok());

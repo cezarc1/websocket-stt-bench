@@ -1,15 +1,3 @@
-"""Golden vector + frame helpers shared by parity tests and benches.
-
-The golden tuple was captured from the Rust reference implementation
-(`services/rust-axum/src/main.rs::compute_stub`) running on the same
-4-sample input that the Rust and Elixir test suites use. Bit-identical
-output across the three implementations is a hard invariant of this repo
-(see CLAUDE.md). If a Python rewrite ever diverges from these numbers,
-that is the bug.
-"""
-
-from __future__ import annotations
-
 import random
 import struct
 
@@ -30,12 +18,6 @@ def golden_frame() -> Frame:
 
 
 def make_realistic_frames(n_frames: int = 50, seed: int = 0xC0FFEE) -> list[Frame]:
-    """50 frames of 640-byte seeded pseudo-random i16 samples.
-
-    Matches the per-flush size the production gateway hands to compute_stub:
-    1000 ms at 16 kHz / 20 ms-per-frame = 50 frames. Seeded so benches and
-    parity checks operate on identical input across runs.
-    """
     rng = random.Random(seed)
     samples_per_frame = FRAME_BYTES // 2
     frames: list[Frame] = []
@@ -45,12 +27,6 @@ def make_realistic_frames(n_frames: int = 50, seed: int = 0xC0FFEE) -> list[Fram
         frames.append(Frame(seq=seq, payload=payload))
     return frames
 
-
-# --- Loadgen frame generator port -------------------------------------------
-# Independent Python port of `loadgen/rust/src/protocol.rs::frame_payload`, so
-# the loadgen/conformance goldens (GOLDEN_ONE_FRAME and the 50-frame golden in
-# `loadgen/rust/src/verify.rs`) are cross-checked against this reference stub
-# rather than only against the Rust stub that produced them.
 
 _U64 = (1 << 64) - 1
 _SPLITMIX_GAMMA = 0x9E37_79B9_7F4A_7C15
@@ -77,15 +53,12 @@ def loadgen_frame_payload(session_id: int, seq: int) -> bytes:
     return struct.pack(f"<{len(samples)}h", *samples)
 
 
-# (session_id, oldest, newest) -> (checksum, zero_crossings, samples, rms,
-# transcript) at 4 passes. Mirrors the Rust constants exactly.
 LOADGEN_GOLDENS: dict[tuple[int, int, int], tuple[int, int, int, float, str]] = {
     (0, 1, 1): (763_539_697, 7, 1_280, 8_323.765219801373, "quick"),
     (7_919, 1, 50): (3_451_184_229, 736, 64_000, 5_956.275069978719, "now"),
 }
 
-# Copy of `crates/stt-stub/src/lib.rs::TRANSCRIPT_POOL`; the Python stub does
-# not compute transcripts, so the parity test applies checksum % len here.
+# Copy of `crates/stt-stub/src/lib.rs::TRANSCRIPT_POOL`.
 TRANSCRIPT_POOL: tuple[str, ...] = (
     "the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "hello", "world",
     "yes", "no", "okay", "right", "left", "stop", "go", "wait", "ready", "done",

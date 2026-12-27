@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -10,66 +11,62 @@
 
 namespace stt {
 
+inline constexpr std::size_t FRAME_BYTES = 640;
+inline constexpr std::string_view RUNTIME_NAME = "cpp23-uwebsockets";
+// uWS force-closes larger messages with no Close frame, so this must sit well above FRAME_BYTES
+// for oversized frames to reach Session::on_binary and get 1003.
+inline constexpr unsigned int MAX_WS_MESSAGE_BYTES = 1024 * 1024;
+static_assert(MAX_WS_MESSAGE_BYTES > 64 * 1024, "must admit the conformance oversized frame");
+
+inline constexpr int CLOSE_PROTOCOL_ERROR = 1002;
+inline constexpr int CLOSE_UNSUPPORTED_DATA = 1003;
+inline constexpr std::string_view REASON_NEED_START = "first message must be start";
+inline constexpr std::string_view REASON_TEXT_AFTER_START =
+    "expected binary PCM frames after start";
+inline constexpr std::string_view REASON_BAD_FRAME_SIZE = "expected 640 byte PCM frame";
+
 inline constexpr std::string_view PARTIAL_TYPE = "partial";
 inline constexpr std::string_view ERROR_TYPE = "error";
 
-// Shared Glaze read options — every decoder in this gateway rejects unknown
-// fields, matching the strict Pydantic/serde/circe setups in sibling gateways.
 inline constexpr glz::opts STRICT_JSON{.error_on_unknown_keys = true};
 inline constexpr glz::opts WIRE_JSON{.error_on_unknown_keys = true, .skip_null_members = false};
 
 enum class ErrorStage : std::uint8_t {
-    WebsocketReceive,
-    BatchFlush,
     InferenceRequest,
     InferenceResponseParse,
-    WebsocketSend,
 };
 
-// Inline + constexpr so the switch folds at call sites where the enum is known
-// at compile time (every call site in this gateway, today).
 [[nodiscard]] constexpr std::string_view to_wire(ErrorStage stage) noexcept {
     switch (stage) {
-        case ErrorStage::WebsocketReceive: return "websocket_receive";
-        case ErrorStage::BatchFlush: return "batch_flush";
         case ErrorStage::InferenceRequest: return "inference_request";
         case ErrorStage::InferenceResponseParse: return "inference_response_parse";
-        case ErrorStage::WebsocketSend: return "websocket_send";
     }
     std::unreachable();
 }
 
 enum class ErrorKind : std::uint8_t {
     Timeout,
-    PoolTimeout,
     Http5xx,
     Http429,
     ConnectionReset,
     ParseError,
-    SendError,
 };
 
 [[nodiscard]] constexpr std::string_view to_wire(ErrorKind kind) noexcept {
     switch (kind) {
         case ErrorKind::Timeout: return "timeout";
-        case ErrorKind::PoolTimeout: return "pool_timeout";
         case ErrorKind::Http5xx: return "http_5xx";
         case ErrorKind::Http429: return "http_429";
         case ErrorKind::ConnectionReset: return "connection_reset";
         case ErrorKind::ParseError: return "parse_error";
-        case ErrorKind::SendError: return "send_error";
     }
     std::unreachable();
 }
 
-// Inbound: `{"type":"start"}`. Strict — any other field rejects the connection.
 struct StartMessage {
     std::string type;
 };
 
-// Inbound: deserialised from the inference server's response JSON. Field
-// widths match the inference server's wire types (checksum is u32 from
-// FNV-1a; everything else u64).
 struct InferResponse {
     double rms = 0.0;
     std::uint64_t zero_crossings = 0;
@@ -79,8 +76,6 @@ struct InferResponse {
     std::uint64_t audio_bytes = 0;
 };
 
-// Outbound: one of these is sent per flush on success. Field widths match
-// the conformance harness's expected schema in `loadgen/rust/src/protocol.rs`.
 struct PartialMessage {
     std::string_view type = PARTIAL_TYPE;
     std::uint64_t oldest_frame_seq = 0;
@@ -98,7 +93,6 @@ struct PartialMessage {
     std::uint64_t inflight_model_jobs = 0;
 };
 
-// Outbound: one of these is sent per flush on failure.
 struct ErrorMessage {
     std::string_view type = ERROR_TYPE;
     std::string_view stage;
@@ -118,7 +112,6 @@ struct ErrorMessage {
     bool retryable = false;
 };
 
-// Build a `PartialMessage` from an `InferResponse` plus per-flush context.
 struct PartialContext {
     std::uint64_t oldest_frame_seq;
     std::uint64_t newest_frame_seq;
@@ -132,10 +125,7 @@ struct PartialContext {
 
 }  // namespace stt
 
-// Field order in each `object(...)` block below controls wire output order and
-// must match the Rust/Go/Java/Scala gateways exactly — the load generator
-// expects identical shape from every runtime. Kept one key/member pair per line
-// for review, so clang-format is off for these tables.
+// Field order sets wire output order and must match the other gateways.
 // clang-format off
 template <>
 struct glz::meta<stt::StartMessage> {

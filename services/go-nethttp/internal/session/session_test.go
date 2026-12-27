@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"sync/atomic"
 	"testing"
@@ -12,13 +13,17 @@ import (
 )
 
 type fakeRunner struct {
-	calls atomic.Int32
-	gate  chan struct{}
-	err   error
+	calls  atomic.Int32
+	gate   chan struct{}
+	err    error
+	bodies chan []byte
 }
 
-func (r *fakeRunner) Infer(ctx context.Context, _ []byte, _ uint32) (protocol.Prediction, error) {
+func (r *fakeRunner) Infer(ctx context.Context, body []byte, _ uint32) (protocol.Prediction, error) {
 	r.calls.Add(1)
+	if r.bodies != nil {
+		r.bodies <- body
+	}
 	if r.gate != nil {
 		select {
 		case <-r.gate:
@@ -73,17 +78,14 @@ func TestFlushBuildsPartialAndPreservesFramesWhileInflight(t *testing.T) {
 	}
 
 	firstOutbox := make(chan string, 1)
-	firstDone := s.flushToOutbox(context.Background(), firstOutbox, 2.34567)
+	s.flushToOutbox(context.Background(), firstOutbox, 2.34567)
 	if _, _, ok := s.handleMessage(MessageBinary, frame(2), time.Now()); ok {
 		t.Fatal("second valid binary should not close")
 	}
 	secondOutbox := make(chan string, 1)
-	secondDone := s.flushToOutbox(context.Background(), secondOutbox, 0)
-
-	select {
-	case <-secondDone:
-	case <-time.After(time.Second):
-		t.Fatal("second flush should skip while first is inflight")
+	s.flushToOutbox(context.Background(), secondOutbox, 0)
+	if calls := runner.calls.Load(); calls > 1 {
+		t.Fatalf("second flush should skip while first is inflight, runner calls = %d", calls)
 	}
 	if got := s.bufferedFrames(); got != 1 {
 		t.Fatalf("buffered frames = %d, want 1", got)
@@ -99,7 +101,7 @@ func TestFlushBuildsPartialAndPreservesFramesWhileInflight(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("first flush did not finish")
 	}
-	<-firstDone
+	waitInflightReleased(t, s)
 	if calls := runner.calls.Load(); calls != 1 {
 		t.Fatalf("runner calls = %d, want 1", calls)
 	}
@@ -114,20 +116,15 @@ func TestFlushHoldsInflightPermitWhileOutboxIsFull(t *testing.T) {
 	_, _, _ = s.handleMessage(MessageText, []byte(`{"type":"start"}`), time.Now())
 	_, _, _ = s.handleMessage(MessageBinary, frame(1), time.Now())
 
-	first := s.flushToOutbox(context.Background(), outbox, 0)
+	s.flushToOutbox(context.Background(), outbox, 0)
 	select {
-	case <-first:
+	case <-s.inflight:
 		t.Fatal("first flush should block while the outbox is full")
 	case <-time.After(50 * time.Millisecond):
 	}
 
 	_, _, _ = s.handleMessage(MessageBinary, frame(2), time.Now())
-	second := s.flushToOutbox(context.Background(), outbox, 0)
-	select {
-	case <-second:
-	case <-time.After(time.Second):
-		t.Fatal("second flush should skip while first is blocked on outbox")
-	}
+	s.flushToOutbox(context.Background(), outbox, 0)
 	if got := s.bufferedFrames(); got != 1 {
 		t.Fatalf("buffered frames = %d, want 1", got)
 	}
@@ -140,11 +137,7 @@ func TestFlushHoldsInflightPermitWhileOutboxIsFull(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("first payload was not waiting on outbox")
 	}
-	select {
-	case <-first:
-	case <-time.After(time.Second):
-		t.Fatal("first flush did not finish after outbox drained")
-	}
+	waitInflightReleased(t, s)
 }
 
 func TestFlushRelaysInferenceError(t *testing.T) {
@@ -161,7 +154,7 @@ func TestFlushRelaysInferenceError(t *testing.T) {
 	_, _, _ = s.handleMessage(MessageBinary, frame(1), time.Now())
 
 	outbox := make(chan string, 1)
-	done := s.flushToOutbox(context.Background(), outbox, 0)
+	s.flushToOutbox(context.Background(), outbox, 0)
 	select {
 	case payload := <-outbox:
 		object := decodeObject(t, []byte(payload))
@@ -171,7 +164,84 @@ func TestFlushRelaysInferenceError(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("flush did not return error payload")
 	}
-	<-done
+	waitInflightReleased(t, s)
+}
+
+func TestBatchBodyIsFramesInOrderAndSequenceContinues(t *testing.T) {
+	t.Parallel()
+
+	runner := &fakeRunner{bodies: make(chan []byte, 2)}
+	s := NewCore(Config{CPUPasses: 4, ModelDelayMS: 75}, runner, 4)
+	_, _, _ = s.handleMessage(MessageText, []byte(`{"type":"start"}`), time.Now())
+	outbox := make(chan string, 2)
+
+	for round, fills := range [][]byte{{1, 2, 3}, {4, 5}} {
+		var want []byte
+		for _, fill := range fills {
+			_, _, _ = s.handleMessage(MessageBinary, frame(fill), time.Now())
+			want = append(want, frame(fill)...)
+		}
+		s.flushToOutbox(context.Background(), outbox, 0)
+		if body := <-runner.bodies; !bytes.Equal(body, want) {
+			t.Fatalf("round %d: body is not the frames in arrival order", round)
+		}
+		object := decodeObject(t, []byte(<-outbox))
+		oldest, newest := float64(fills[0]), float64(fills[len(fills)-1])
+		if object["oldest_frame_seq"] != oldest || object["newest_frame_seq"] != newest ||
+			object["frames"] != float64(len(fills)) {
+			t.Fatalf("round %d: partial = %#v", round, object)
+		}
+		waitInflightReleased(t, s)
+		s.releaseInflight()
+	}
+}
+
+// A batch handed to the runner must not change when later frames arrive.
+func TestInflightBodyIsNotOverwrittenByLaterFrames(t *testing.T) {
+	t.Parallel()
+
+	runner := &fakeRunner{gate: make(chan struct{}), bodies: make(chan []byte, 1)}
+	s := NewCore(Config{CPUPasses: 4, ModelDelayMS: 75}, runner, 4)
+	_, _, _ = s.handleMessage(MessageText, []byte(`{"type":"start"}`), time.Now())
+	_, _, _ = s.handleMessage(MessageBinary, frame(1), time.Now())
+
+	s.flushToOutbox(context.Background(), make(chan string, 1), 0)
+	body := <-runner.bodies
+	for fill := byte(2); fill < 120; fill++ {
+		_, _, _ = s.handleMessage(MessageBinary, frame(fill), time.Now())
+	}
+	if !bytes.Equal(body, frame(1)) {
+		t.Fatal("in-flight body changed after later frames were buffered")
+	}
+	if got := s.bufferedFrames(); got != 118 {
+		t.Fatalf("buffered frames = %d, want 118", got)
+	}
+	close(runner.gate)
+	waitInflightReleased(t, s)
+}
+
+// Not parallel: testing.AllocsPerRun refuses to run in a parallel test.
+func TestBufferingAFrameDoesNotAllocate(t *testing.T) { //nolint:paralleltest // see above
+	s := NewCore(Config{CPUPasses: 4, ModelDelayMS: 75}, &fakeRunner{}, 4)
+	_, _, _ = s.handleMessage(MessageText, []byte(`{"type":"start"}`), time.Now())
+	payload, now := frame(7), time.Now()
+
+	allocs := testing.AllocsPerRun(typicalBatch-1, func() {
+		_, _, _ = s.handleMessage(MessageBinary, payload, now)
+	})
+	if allocs != 0 {
+		t.Fatalf("buffering a frame allocated %.1f objects, want 0", allocs)
+	}
+}
+
+func waitInflightReleased(t *testing.T, s *Core) {
+	t.Helper()
+
+	select {
+	case <-s.inflight:
+	case <-time.After(time.Second):
+		t.Fatal("inflight permit was not released")
+	}
 }
 
 func frame(fill byte) []byte {

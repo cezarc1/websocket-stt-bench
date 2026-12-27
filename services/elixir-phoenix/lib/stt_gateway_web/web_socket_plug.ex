@@ -9,7 +9,7 @@ defmodule SttGatewayWeb.WebSocketPlug do
   @spec call(Plug.Conn.t(), list()) :: Plug.Conn.t()
   def call(conn, _opts) do
     conn
-    |> WebSockAdapter.upgrade(SttGatewayWeb.SttWebSocket, [], timeout: 60_000)
+    |> WebSockAdapter.upgrade(SttGatewayWeb.SttWebSocket, [], timeout: :infinity)
     |> halt()
   end
 end

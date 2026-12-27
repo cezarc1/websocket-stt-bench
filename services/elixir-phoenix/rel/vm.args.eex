@@ -1,0 +1,4 @@
+## Schedulers sleep instead of spinning: spinning only burns the pod's CPU quota.
++sbwt none
++sbwtdcpu none
++sbwtdio none

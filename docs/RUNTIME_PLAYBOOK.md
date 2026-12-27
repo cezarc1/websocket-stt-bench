@@ -217,11 +217,16 @@ the sweep section.
 
 Regenerate the graph: the data points are **hardcoded** in
 `analysis/stt_analysis/comparison_chart_gen.py` — add a row to `RUNTIMES`
-(tuple order: `name, sessions@1vCPU, LOC, dx, dy, ha`; only add to `PARETO`
-if nothing else has both higher sessions *and* lower LOC), then run it from
+(tuple order: `name, sessions@1vCPU, sessions@2vCPU, LOC, dx, dy, ha`;
+`PARETO` is computed automatically), then run it from
 the `analysis/` dir with an explicit out path back to repo `docs/`:
 `cd analysis && ../.tools/bin/uv run python -m
-stt_analysis.comparison_chart_gen --out ../docs/loc-vs-capacity.png`.
+stt_analysis.comparison_chart_gen --out ../docs/loc-vs-capacity.png
+--vcpu-out ../docs/capacity-by-vcpu.png
+--concurrency-out ../docs/async-vs-event-loop.png --moves-out
+../docs/what-moved-the-numbers.png --scaling-out ../docs/scaling-to-4-vcpu.png`.
+The README shows the vCPU and concurrency charts. The other three are in
+`docs/RESULTS.md`.
 
 ### Phase 8 — Memory, then PR  ([ASK] before opening the PR)
 
@@ -254,7 +259,7 @@ stt_analysis.comparison_chart_gen --out ../docs/loc-vs-capacity.png`.
 
 ```
 Runtime:                <name+version>
-Production LOC / files: <n> / <n>
+Production LOC / files: <n> / <n>   (python3 scripts/loc_count.py; add the gateway to SERVICES there first)
 Autonomous debug iterations to first conformance-green: <n>
 Bug classes hit (and how diagnosed):
   - <e.g. toolchain build failure / protocol misread / transport / perf cliff>

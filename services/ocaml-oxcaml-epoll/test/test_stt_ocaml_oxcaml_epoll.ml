@@ -1,4 +1,5 @@
 module P = Stt_ocaml_oxcaml_epoll.Protocol
+module Json_codec = Stt_ocaml_oxcaml_epoll.Json_codec
 
 let test_accept_key_matches_rfc () =
   let got = Stt_ocaml_oxcaml_epoll.Handshake.accept_key "dGhlIHNhbXBsZSBub25jZQ==" in
@@ -68,7 +69,7 @@ let test_partial_writer_matches_string_serializer () =
     }
   in
   let out = Buffer.create 256 in
-  let writer : P.json_writer =
+  let writer : Json_codec.json_writer =
     { add_string = (fun s -> Buffer.add_string out s)
     ; add_char = (fun c -> Buffer.add_char out c)
     }
@@ -97,7 +98,7 @@ let test_error_writer_matches_string_serializer () =
     }
   in
   let out = Buffer.create 384 in
-  let writer : P.json_writer =
+  let writer : Json_codec.json_writer =
     { add_string = (fun s -> Buffer.add_string out s)
     ; add_char = (fun c -> Buffer.add_char out c)
     }
@@ -175,6 +176,35 @@ let test_mask_copy_unmasked_640_preserves_offsets () =
     (Bytes.sub_string dst 7 640);
   Alcotest.(check char) "prefix untouched" '\255' (Bytes.get dst 6);
   Alcotest.(check char) "suffix untouched" '\255' (Bytes.get dst (7 + 640))
+;;
+
+let test_mask_copy_unmasked_matches_bytewise () =
+  let src = Bytes.init 700 (fun i -> Char.chr (((i * 37) + 11) land 0xff)) in
+  List.iter
+    (fun (len, payload_pos, mask_pos, dst_pos) ->
+      let expected = Bytes.make (dst_pos + len + 2) '\255' in
+      for i = 0 to len - 1 do
+        let m = Char.code (Bytes.get src (mask_pos + (i land 3))) in
+        Bytes.set
+          expected
+          (dst_pos + i)
+          (Char.chr (Char.code (Bytes.get src (payload_pos + i)) lxor m))
+      done;
+      let dst = Bytes.make (dst_pos + len + 2) '\255' in
+      Stt_ocaml_oxcaml_epoll.Mask.copy_unmasked
+        src
+        ~payload_pos
+        ~mask_pos
+        dst
+        ~dst_pos
+        ~len;
+      Alcotest.(check string)
+        (Printf.sprintf "len %d at %d/%d/%d" len payload_pos mask_pos dst_pos)
+        (Bytes.to_string expected)
+        (Bytes.to_string dst))
+    (List.concat_map
+       (fun len -> [ len, 8, 4, 0; len, 11, 3, 5; len, 13, 1, 7 ])
+       (640 :: List.init 18 Fun.id))
 ;;
 
 let test_websocket_writes_frame_into_existing_buffer () =
@@ -397,6 +427,10 @@ let () =
             "mask copy unmasked 640 preserves offsets"
             `Quick
             test_mask_copy_unmasked_640_preserves_offsets
+        ; Alcotest.test_case
+            "mask word unmask matches bytewise"
+            `Quick
+            test_mask_copy_unmasked_matches_bytewise
         ; Alcotest.test_case
             "websocket writes frame into existing buffer"
             `Quick

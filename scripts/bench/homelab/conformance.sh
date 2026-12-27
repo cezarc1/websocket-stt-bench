@@ -2,7 +2,9 @@
 # In-cluster black-box conformance for every 1-vCPU gateway at once.
 #   scripts/bench/homelab/conformance.sh [image-tag] [placement-values]
 # ONLY="chartKey1 chartKey2" limits the run. LOADGEN_TAG picks the stt-conformance
-# image (default: the gateway tag). Scales the gateways back to 0.
+# image (default: the gateway tag). GATEWAY_TAG moves only the servers' images,
+# leaving inference on [image-tag]. EXTRA_SETS="gateways.rust.env.X=y ..." adds chart
+# values for the run only. Scales the gateways back to 0.
 set -uo pipefail
 TAG=${1:-colocated-rerun}
 PLACEMENT=${2:-values-colocated.yaml}
@@ -15,6 +17,7 @@ GWS="rust:stt-rust-axum-gateway:3000
 rustSync:stt-rust-sync-gateway:10000
 cpp23UWebsockets:stt-cpp23-uwebsockets-gateway:1500
 ocamlOxcamlEpoll:stt-ocaml-oxcaml-epoll-gateway:9200
+ocamlEpoll:stt-ocaml-epoll-gateway:9300
 javaHelidonNima:stt-java-helidon-nima-gateway:5000
 typescriptBun:stt-typescript-bun-gateway:7000
 goNethttp:stt-go-nethttp-gateway:6000
@@ -28,7 +31,9 @@ if [ -n "${ONLY:-}" ]; then GWS=$(printf "%s\n" "$GWS" | grep -E "^($(echo "$ONL
 SETS=()
 while IFS=: read -r key svc port; do
   SETS+=(--set "gateways.${key}.replicas=1")
+  [ -n "${GATEWAY_TAG:-}" ] && SETS+=(--set "gateways.${key}.imageTag=${GATEWAY_TAG}")
 done <<< "$GWS"
+for extra in ${EXTRA_SETS:-}; do SETS+=(--set "$extra"); done
 echo "[$(date +%T)] scaling gateways to 1 (tag $TAG, $PLACEMENT)"
 "${H[@]}" upgrade --install stt-bench "$REPO/charts/stt-bench" "${VALS[@]}" --set images.tag="$TAG" "${SETS[@]}" --wait --timeout 10m >/dev/null \
   || { echo "helm scale-up failed"; "${K[@]}" get pods -o wide; }

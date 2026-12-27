@@ -39,9 +39,6 @@ std::string with_default(const EnvLookup& env, std::string_view key, std::string
     return fallback;
 }
 
-// Env values for time durations are always milliseconds (FLUSH_INTERVAL_MS,
-// INFERENCE_TIMEOUT_MS, …) — collapse the parse-as-int64-then-wrap pattern
-// into one call instead of three.
 std::chrono::milliseconds with_default_ms(const EnvLookup& env, std::string_view key,
                                           std::chrono::milliseconds fallback) {
     return std::chrono::milliseconds(with_default<std::int64_t>(env, key, fallback.count()));
@@ -64,8 +61,7 @@ Config load_config(const EnvLookup& env) {
         with_default_ms(env, "FLUSH_PHASE_JITTER_MS", config.flush_phase_jitter);
     config.worker_threads = with_default(env, "WORKER_THREADS", config.worker_threads);
 
-    // A non-positive flush interval would spin `FlushTimerWheel::tick`'s
-    // catch-up loop forever; reject at the config boundary.
+    // A non-positive interval would spin the timer catch-up loop forever.
     if (config.flush_interval.count() <= 0) {
         throw std::runtime_error(std::format("FLUSH_INTERVAL_MS must be positive, got {}",
                                              config.flush_interval.count()));

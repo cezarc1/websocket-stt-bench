@@ -14,49 +14,25 @@ export const REASON_BAD_FRAME_SIZE = "expected 640 byte PCM frame";
 export const REASON_SEND_DROPPED = "outbound message dropped";
 export const REASON_BACKLOG_EXCEEDED = "gateway overloaded: frame backlog limit exceeded";
 
-export type ErrorStage =
-  | "websocket_receive"
-  | "batch_flush"
-  | "inference_request"
-  | "inference_response_parse"
-  | "websocket_send";
+export type ErrorStage = "inference_request" | "inference_response_parse";
 
-export type ErrorKind =
-  | "timeout"
-  | "pool_timeout"
-  | "http_5xx"
-  | "http_429"
-  | "connection_reset"
-  | "parse_error"
-  | "send_error";
-
-const NonNegativeSafeIntegerSchema = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
-const PositiveSafeIntegerSchema = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
-const FiniteNumberSchema = v.pipe(v.number(), v.finite());
+export type ErrorKind = "timeout" | "http_5xx" | "http_429" | "connection_reset" | "parse_error";
 
 const StartMessageSchema = v.strictObject({
   type: v.literal("start"),
 });
 
-export const PredictionSchema = v.strictObject({
-  rms: FiniteNumberSchema,
-  zero_crossings: NonNegativeSafeIntegerSchema,
-  checksum: NonNegativeSafeIntegerSchema,
-  samples: PositiveSafeIntegerSchema,
-  transcript: v.string(),
-  audio_bytes: PositiveSafeIntegerSchema,
-});
+export interface Prediction {
+  readonly rms: number;
+  readonly zero_crossings: number;
+  readonly checksum: number;
+  readonly samples: number;
+  readonly transcript: string;
+  readonly audio_bytes: number;
+}
 
-export type Prediction = v.InferOutput<typeof PredictionSchema>;
-
-export type ParseResult<T> =
-  | { readonly success: true; readonly output: T }
-  | { readonly success: false; readonly message: string };
-
-export interface Frame {
-  readonly seq: number;
-  readonly payload: Uint8Array;
-  readonly receivedAtMs: number;
+export interface ParseResult {
+  readonly success: boolean;
 }
 
 export interface PartialBuildInput {
@@ -87,23 +63,38 @@ export interface ErrorBuildInput {
   readonly retryable: boolean;
 }
 
-export function parseStartMessage(text: string): ParseResult<{ type: "start" }> {
+export function parseStartMessage(text: string): ParseResult {
   let payload: unknown;
   try {
     payload = JSON.parse(text);
-  } catch (error) {
-    return { success: false, message: errorMessage(error) };
+  } catch {
+    return { success: false };
   }
 
-  const result = v.safeParse(StartMessageSchema, payload);
-  if (!result.success) {
-    return { success: false, message: result.issues.map((issue) => issue.message).join("; ") };
-  }
-  return { success: true, output: result.output };
+  return { success: v.safeParse(StartMessageSchema, payload).success };
 }
 
+function isCount(value: unknown, min: number): boolean {
+  return Number.isSafeInteger(value) && (value as number) >= min;
+}
+
+/** Exactly the six Prediction fields, typed and in range; anything else throws. */
 export function parsePrediction(payload: unknown): Prediction {
-  return v.parse(PredictionSchema, payload);
+  const p = payload as Record<string, unknown> | null;
+  if (
+    typeof p !== "object" ||
+    p === null ||
+    Object.keys(p).length !== 6 ||
+    !Number.isFinite(p.rms) ||
+    !isCount(p.zero_crossings, 0) ||
+    !isCount(p.checksum, 0) ||
+    !isCount(p.samples, 1) ||
+    typeof p.transcript !== "string" ||
+    !isCount(p.audio_bytes, 1)
+  ) {
+    throw new TypeError("inference response does not match the prediction schema");
+  }
+  return p as unknown as Prediction;
 }
 
 export function isPcmFrame(message: unknown): boolean {
@@ -162,17 +153,6 @@ export function buildErrorMessage(input: ErrorBuildInput): string {
     inference_status: input.inferenceStatus,
     retryable: input.retryable,
   });
-}
-
-export function concatFrames(frames: Frame[]): Uint8Array {
-  const totalBytes = frames.reduce((total, frame) => total + frame.payload.byteLength, 0);
-  const body = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const frame of frames) {
-    body.set(frame.payload, offset);
-    offset += frame.payload.byteLength;
-  }
-  return body;
 }
 
 export function roundMillis(value: number): number {

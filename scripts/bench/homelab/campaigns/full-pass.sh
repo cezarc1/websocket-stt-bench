@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # One full homelab pass: conformance for every gateway on the exact images,
-# then every 1-vCPU and 2-vCPU ceiling sweep.  scripts/bench/homelab/full-pass.sh <out-dir> [gateway-tag] [loadgen-tag]
+# then every 1-vCPU and 2-vCPU ceiling sweep.  scripts/bench/homelab/campaigns/full-pass.sh <out-dir> [gateway-tag] [loadgen-tag]
 set -uo pipefail
 OUT=${1:?out dir}; TAG=${2:-colocated-rerun}; LGTAG=${3:-$TAG}
-REPO="$(cd "$(dirname "$0")/../../.." && pwd)"; cd "$REPO"; mkdir -p "$OUT/1vcpu" "$OUT/2vcpu"
+REPO="$(cd "$(dirname "$0")/../../../.." && pwd)"; cd "$REPO"; mkdir -p "$OUT/1vcpu" "$OUT/2vcpu"
 ONE="rustSync cpp23UWebsockets rust ocamlOxcamlEpoll javaHelidonNima typescriptBun goNethttp ocamlOxcaml ocamlWebsocketAsync scalaPekko elixir pythonGil315 pythonFt315"
 # Single-loop runtimes (OCaml, Bun) cannot use a second vCPU and are not swept at 2.
 TWO="rustSync-2vcpu cpp23UWebsockets-2vcpu rust-2vcpu javaHelidonNima-2vcpu goNethttp-2vcpu scalaPekko-2vcpu elixir-2vcpu pythonGil315-2vcpu pythonFt315-2vcpu"

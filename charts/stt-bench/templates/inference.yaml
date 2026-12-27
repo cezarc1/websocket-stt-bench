@@ -31,7 +31,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: inference-server
-          image: {{ include "stt-bench.image" (list . .Values.inference.image) }}
+          image: {{ include "stt-bench.image" (list . .Values.inference.image .Values.inference.imageTag) }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
           {{- with .Values.inference.cpuAffinity }}
           command: ["taskset", "-c", {{ . | quote }}, "stt-inference-server"]
@@ -39,9 +39,17 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.inference.port }}
+            {{- with .Values.inference.adminPort }}
+            - name: admin
+              containerPort: {{ . }}
+            {{- end }}
           env:
             - name: PORT
               value: {{ .Values.inference.port | quote }}
+            {{- with .Values.inference.adminPort }}
+            - name: ADMIN_PORT
+              value: {{ . | quote }}
+            {{- end }}
             {{- range $name, $value := .Values.inference.env }}
             - name: {{ $name }}
               value: {{ $value | quote }}

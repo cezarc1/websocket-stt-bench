@@ -3,10 +3,6 @@ package stt.protocol;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 
-/**
- * {@code partial} message sent back to the load generator on each successful flush. Field order
- * matches the Rust / Go gateways for line-by-line diff-ability.
- */
 @JsonPropertyOrder({
     "type",
     "oldest_frame_seq",

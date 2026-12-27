@@ -161,6 +161,7 @@ socket2 = "0.6.3"
 mio = "1.2.0"
 hdrhistogram = "7.5.4"
 anyhow = "1.0.103"
+libc = "0.2.186"
 
 [ocaml]
 # OxCaml is Jane Street's experimental OCaml compiler fork. Per
@@ -240,6 +241,17 @@ async = "latest"
 yojson = "latest"
 ppx_jane = "latest"
 alcotest = "latest"
+
+[ocaml_stock_epoll.dependencies]
+# docker/ocaml-epoll.Dockerfile builds services/ocaml-oxcaml-epoll with the
+# stock compiler above. These are pinned to the versions the OxCaml image
+# resolves (dune 3.24.2, yojson 2.2.2+ox, alcotest 1.9.0+ox) so the two epoll
+# images differ only in the compiler. Keep the Dockerfile ARG defaults and
+# docker-compose.yml build args in sync, and re-check them whenever
+# `oxcaml_repo_commit` moves.
+dune = "3.24.2"
+yojson = "2.2.2"
+alcotest = "1.9.0"
 
 [containers.ocaml_stock]
 opam_debian_12 = "ocaml/opam:debian-12-ocaml-5.4@sha256:32b5cf76c63c12391c01c177a03a3ea8dbc1b53272e64da36e8493d7a09d7530"

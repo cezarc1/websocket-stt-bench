@@ -4,13 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-A comparative benchmark of streaming speech-to-text gateways implementing one shared WebSocket protocol across three runtimes:
+A comparative benchmark of streaming speech-to-text gateways ("servers under test" in the README) implementing one shared WebSocket protocol. There are thirteen gateway directories under `services/` and fourteen rows in the results, because the Python gateway is built for two interpreters:
 
-- `services/rust-axum/` — Axum + Tokio gateway
-- `services/python-fastapi/` — FastAPI on Granian gateway, CPython 3.15.2t free-threading (plus a 3.15.2 GIL build of the same code)
-- `services/elixir-phoenix/` — Phoenix + Bandit gateway (`WebSock` adapter, no channels)
-- `services/inference-server/` — shared deterministic compute (Rust + Axum). All three gateways POST batched PCM here over HTTP/2 instead of computing inline.
-- `loadgen/rust/` — single Rust load generator that drives all three
+- Hand-written event loops: `rust-sync` (two `mio` threads, no async runtime), `ocaml-oxcaml-epoll`, `ocaml-epoll` (the same source on stock OCaml 5.4), `cpp23-uwebsockets`.
+- Async runtimes: `rust-axum` (Axum + Tokio), `ocaml-oxcaml` and `ocaml-websocket-async` (OCaml Async), `python-fastapi` (FastAPI on Granian; CPython 3.15.2t free-threading plus a 3.15.2 GIL build of the same code), `typescript-bun`.
+- Goroutines, virtual threads and actors: `go-nethttp`, `java-helidon-nima`, `scala-pekko`, `elixir-phoenix` (Phoenix + Bandit, `WebSock` adapter, no channels).
+- `services/inference-server/` — shared deterministic compute (Rust + Axum). Every gateway POSTs batched PCM here over HTTP instead of computing inline.
+- `loadgen/rust/` — the single Rust load generator, recorder (`stt-record`), offline judge (`stt-eval`) and conformance suite that drive all of them.
+
+Results are in `README.md` (short) and `docs/RESULTS.md` (full); `docs/README.md` indexes the rest, including the research log.
 
 The deterministic STT stub (FNV-1a checksum, RMS, zero crossings, plus a transcript word indexed by checksum) is now centralized: it lives in the shared `crates/stt-stub` crate (`stt_stub::compute_stub`), which the inference server runs and the loadgen/conformance harness reuses to recompute the expected output of every partial; it is the single source of truth for numeric outputs. A Python reimplementation in `services/python-fastapi/app/stub.py::compute_stub` exists *only* for cross-language parity tests under `services/python-fastapi/tests/`; nothing on the runtime path calls it. Numeric divergence between the inference server and that reference impl is a bug.
 
@@ -31,7 +33,7 @@ Every service must implement identical behavior at `/ws/stt`:
 5. The `partial` payload **must** include `oldest_frame_seq`, `newest_frame_seq`, `flush_lateness_ms`, and `inflight_model_jobs` — the load generator depends on these to compute per-frame latency curves.
 6. Invalid first messages close with WebSocket code `1002`. Invalid binary frame sizes close with code `1003`. Normal client close should finish promptly and must not require a final drained partial.
 
-When changing the protocol, update all three services, `loadgen/rust/src/protocol.rs`, `loadgen/rust/src/main.rs`, and `loadgen/rust/src/bin/stt-conformance.rs` together.
+When changing the protocol, update every gateway under `services/`, `loadgen/rust/src/protocol.rs`, `loadgen/rust/src/main.rs`, and `loadgen/rust/src/bin/stt-conformance.rs` together.
 
 The runtime-specific marshalling choices are intentional:
 
@@ -43,7 +45,7 @@ The runtime-specific marshalling choices are intentional:
 
 Each gateway bounds itself to **at most one in-flight inference request per WebSocket** so back-pressure shows up as growing oldest-frame latency rather than unbounded task spawning. Skipping this changes what the benchmark measures.
 
-- Rust: `Semaphore::new(1)` + `try_acquire_owned()` in `services/rust-axum/src/session.rs::flush_loop`.
+- Rust: the session task holds at most one `inflight` request future, and a tick that finds it set is skipped (`services/rust-axum/src/session.rs::run_session`).
 - Python: `SttSession.inflight` guards `_flush_loop` before scheduling `_process_batch` in `services/python-fastapi/app/session.py`.
 - Elixir: `busy?` flag in `SttGatewayWeb.SttWebSocket.State` guards `do_flush/3` before starting the compute task.
 
@@ -81,16 +83,13 @@ Run a single Rust test: `cargo nextest run -p stt-loadgen payload_is_one_pcm_fra
 
 ## Compose layout
 
-`docker-compose.yml` defines eight service variants across two profiles:
-
-- `single` profile (1 CPU, 1 GB): `python-fastapi-stock-single`, `python-fastapi-mt-single`, `elixir-phoenix-single`, `rust-axum-single`.
-- `multi` profile (4 CPU, 1 GB): same four with `-multi` suffix and `WORKER_THREADS=4`.
+`docker-compose.yml` defines a `single` and a `multi` profile, with one `<gateway>-single` and one `<gateway>-multi` service per gateway (`ocaml-epoll` has only `-single`).
 
 Python ships two free-threaded (CPython 3.15.2t) flavors per profile, plus a `python-fastapi-stock-gil-{single,multi}` CPython 3.15.2 GIL build on port `8003`:
 - **stock** = one asyncio loop; free-threading still benefits the in-process `ThreadPoolExecutor` sized by `WORKER_THREADS`.
 - **mt** = Granian multi-loop, controlled by `GRANIAN_RUNTIME_THREADS`. This is the headline free-threaded configuration.
 
-Port map: Rust `3001`, Python stock `8001`, Python mt `8002`, Elixir `4001`. The `loadgen` profile mounts `./results` and runs the load generator container; for local benches against host services use `just bench-ladder SERVICE ws://127.0.0.1:<port>/ws/stt`.
+Host ports for the `single` profile: `rust-axum` 3001, `rust-sync` 10001, `cpp23-uwebsockets` 1501, `go-nethttp` 6001, `typescript-bun` 7001, `java-helidon-nima` 5001, `scala-pekko` 2501, `elixir-phoenix` 4001, Python stock 8001 / mt 8002 / GIL 8003, `ocaml-oxcaml` 9001, `ocaml-websocket-async` 9101, `ocaml-oxcaml-epoll` 9201, `ocaml-epoll` 9301. The `loadgen` profile mounts `./results` and runs the load generator container; for local benches against host services use `just bench-ladder SERVICE ws://127.0.0.1:<port>/ws/stt`.
 
 ## Reliable load-test workflow
 

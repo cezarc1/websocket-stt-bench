@@ -36,101 +36,109 @@ let opcode_to_int = function
   | Other n -> n
 ;;
 
-(* Header bytes are read with [Reader.read_char] — no per-byte [Bytes] allocation on the
-   50 fps/session hot path. *)
-let read_byte reader =
-  match%bind Reader.read_char reader with
-  | `Eof -> return None
-  | `Ok c -> return (Some (Char.to_int c))
-;;
+let protocol_error = 1002
 
-let read_bytes reader ~len =
-  let buf = Bytes.create len in
-  match%bind Reader.really_read reader ~len buf with
-  | `Eof _ -> return None
-  | `Ok -> return (Some buf)
-;;
+type header =
+  { mutable fin : bool
+  ; mutable opcode : int
+  ; mutable header_len : int
+  ; mutable payload_len : int
+  }
 
-let parse_extended_length reader ~base_len =
-  if base_len < 126
-  then return (Some base_len)
-  else if base_len = 126
-  then (
-    match%bind read_bytes reader ~len:2 with
-    | None -> return None
-    | Some b -> return (Some (Stdlib.Bytes.get_uint16_be b 0)))
+let create_header () = { fin = false; opcode = 0; header_len = 0; payload_len = 0 }
+
+let parse_header (h : header) buf ~pos ~len =
+  if len < 2
+  then `Need_more
   else (
-    (* 127: 8-byte length. Cap at 1 GiB to defend against absurd inbound frame sizes; the
-       gateway never reads bigger than 64 KB here. *)
-    match%bind read_bytes reader ~len:8 with
-    | None -> return None
-    | Some b ->
-      let full = Stdlib.Bytes.get_int64_be b 0 in
-      (* RFC 6455 §5.2: the most significant bit MUST be 0. [get_int64_be] is signed, so a
-         set MSB reads as negative and would otherwise reach [Bytes.create] and raise. *)
-      if Int64.( < ) full 0L || Int64.( > ) full (Int64.of_int (1 lsl 30))
-      then return None
-      else return (Some (Int64.to_int_exn full)))
+    let byte0 = Char.to_int (Bigstring.get buf pos) in
+    let byte1 = Char.to_int (Bigstring.get buf (pos + 1)) in
+    let fin = byte0 land 0x80 <> 0 in
+    let opcode = byte0 land 0x0F in
+    let base_len = byte1 land 0x7F in
+    let ext = if base_len < 126 then 0 else if base_len = 126 then 2 else 8 in
+    if byte0 land 0x70 <> 0
+    then `Error "reserved bits set"
+    else if byte1 land 0x80 = 0
+    then `Error "client frame not masked"
+    else if opcode >= 0x8 && (base_len > 125 || not fin)
+    then `Error "invalid control frame"
+    else if len < 2 + ext
+    then `Need_more
+    else (
+      let payload_len =
+        if base_len < 126
+        then base_len
+        else if base_len = 126
+        then Bigstring.get_uint16_be buf ~pos:(pos + 2)
+        else (
+          (* RFC 6455 5.2: the MSB must be 0; [_trunc] would drop it, so test it first. *)
+          let full = Bigstring.get_int64_be_trunc buf ~pos:(pos + 2) in
+          if Char.to_int (Bigstring.get buf (pos + 2)) land 0x80 <> 0
+             || full < 0
+             || full > 1 lsl 30
+          then -1
+          else full)
+      in
+      if payload_len < 0
+      then `Error "frame too large"
+      else if len < 2 + ext + 4
+      then `Need_more
+      else (
+        h.fin <- fin;
+        h.opcode <- opcode;
+        h.header_len <- 2 + ext + 4;
+        h.payload_len <- payload_len;
+        `Ok)))
 ;;
 
-(* Unmask in place on the payload buffer: one buffer, no intermediate string copy,
-   [unsafe] get/set since indices are loop-bounded. *)
-let unmask_inplace buf ~mask =
-  let len = Bytes.length buf in
+let unmask_into src ~pos ~len ~mask_pos dst ~dst_pos =
   for i = 0 to len - 1 do
-    let m = Char.to_int (Bytes.unsafe_get mask (i land 3)) in
-    let b = Char.to_int (Bytes.unsafe_get buf i) lxor m in
-    Bytes.unsafe_set buf i (Char.unsafe_of_int b)
+    let m = Char.to_int (Bigstring.unsafe_get src (mask_pos + (i land 3))) in
+    let b = Char.to_int (Bigstring.unsafe_get src (pos + i)) lxor m in
+    Bytes.unsafe_set dst (dst_pos + i) (Char.unsafe_of_int b)
   done
 ;;
 
-let read reader =
-  match%bind read_byte reader with
-  | None -> return `Eof
-  | Some byte0 ->
-    let fin = byte0 land 0x80 <> 0 in
-    let opcode = opcode_of_int (byte0 land 0x0F) in
-    (match%bind read_byte reader with
-     | None -> return `Eof
-     | Some _ when byte0 land 0x70 <> 0 ->
-       (* RFC 6455 §5.2: RSV1-3 MUST be 0 unless an extension was negotiated (none is). *)
-       return (`Error "reserved bits set")
-     | Some byte1 ->
-       let masked = byte1 land 0x80 <> 0 in
-       let base_len = byte1 land 0x7F in
-       (* RFC 6455 §5.1: a server MUST close on an unmasked client frame. Surfaced as
-          [`Error] so the server layer closes with 1002. *)
-       if not masked
-       then return (`Error "client frame not masked")
-       else (
-         match%bind parse_extended_length reader ~base_len with
-         | None -> return (`Error "frame too large")
-         | Some len ->
-           (* RFC 6455 §5.5: control frames (opcode >= 8) must be <= 125 bytes and not
-              fragmented. *)
-           let is_control = byte0 land 0x0F >= 0x8 in
-           if is_control && (len > 125 || not fin)
-           then return (`Error "invalid control frame")
-           else (
-             match%bind read_bytes reader ~len:4 with
-             | None -> return `Eof
-             | Some mask ->
-               (match%bind read_bytes reader ~len with
-                | None -> return `Eof
-                | Some raw ->
-                  unmask_inplace raw ~mask;
-                  (* [raw] is never mutated after this point — it is handed off as the
-                     immutable payload. *)
-                  let payload =
-                    Bytes.unsafe_to_string ~no_mutation_while_string_reachable:raw
-                  in
-                  return (`Ok { fin; opcode; payload })))))
+let unmask_to_string src ~pos ~len ~mask_pos =
+  let out = Bytes.create len in
+  unmask_into src ~pos ~len ~mask_pos out ~dst_pos:0;
+  Bytes.unsafe_to_string ~no_mutation_while_string_reachable:out
 ;;
 
-(* Server frames are unmasked (RFC 6455 §5.1). Header is at most 4 bytes for our payloads
-   (<64 KB); build it in one stack buffer + a single [Writer.write_bytes] rather than
-   per-byte writes. *)
-let write writer (t : t) =
+let continue_chunk = return `Continue
+let pause_reading = -1
+
+(* Parses every complete frame in the chunk synchronously. [on_frame] gets the payload
+   position (mask at [pos - 4]) and returns 0 to go on, [pause_reading] to resume only
+   after [wait ()], or a close code. [reject_early] decides an incomplete frame from its
+   header alone (0 or a close code), so a frame that will be refused is not buffered. *)
+let handle_chunk (h : header) ~on_frame ~reject_early ~wait buf ~pos ~len =
+  let rec loop consumed =
+    let frame_pos = pos + consumed in
+    let avail = len - consumed in
+    match parse_header h buf ~pos:frame_pos ~len:avail with
+    | `Error _ -> return (`Stop_consumed (protocol_error, consumed))
+    | `Need_more -> return (`Consumed (consumed, `Need_unknown))
+    | `Ok ->
+      let total = h.header_len + h.payload_len in
+      if avail < total
+      then (
+        match reject_early () with
+        | 0 -> return (`Consumed (consumed, `Need total))
+        | code -> return (`Stop_consumed (code, consumed)))
+      else (
+        match on_frame buf ~pos:(frame_pos + h.header_len) with
+        | 0 -> if total = avail then continue_chunk else loop (consumed + total)
+        | code when code = pause_reading ->
+          wait ()
+          >>= fun () -> if total = avail then continue_chunk else loop (consumed + total)
+        | code -> return (`Stop_consumed (code, consumed + total)))
+  in
+  loop 0
+;;
+
+let write_frame writer (t : t) =
   let payload_len = String.length t.payload in
   let byte0 = (if t.fin then 0x80 else 0) lor (opcode_to_int t.opcode land 0x0F) in
   let header =
@@ -155,9 +163,12 @@ let write writer (t : t) =
       h)
   in
   Writer.write_bytes writer header;
-  Writer.write writer t.payload;
-  (* Not [Writer.flushed]: that never becomes determined once the peer has gone
-     (EPIPE/ECONNRESET), which would wedge the writer/receive loops and leak the session. *)
+  Writer.write writer t.payload
+;;
+
+let write writer t =
+  write_frame writer t;
+  (* [Writer.flushed] never resolves once the peer is gone, which would wedge the loops. *)
   Writer.flushed_or_failed_unit writer
 ;;
 
@@ -171,8 +182,6 @@ let close ?(code = 1000) () =
   { fin = true; opcode = Close; payload = Bytes.to_string payload }
 ;;
 
-(* RFC 6455 §5.5.1 / §7.4: a Close body is empty or a 2-byte code (+ optional reason). A
-   1-byte body, or a code that must never appear on the wire, is a protocol error. *)
 let valid_close_payload payload =
   match String.length payload with
   | 0 -> true

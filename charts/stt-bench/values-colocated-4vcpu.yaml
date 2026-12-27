@@ -1,0 +1,36 @@
+# values-colocated.yaml re-laid for a 4-vCPU gateway on cezar-4090
+# (i9-13900F: P-cores are hyperthread pairs (0,1) .. (14,15), E-cores 16-31).
+# A 4-vCPU gateway takes one thread of each of P-cores 0-3 (CPUs 0,2,4,6,
+# set per shape in sweep.py), which displaces the loadgen from CPUs 4-11:
+#   gateway    0,2,4,6 (4-vCPU shapes) or 0,2 (the default below)
+#   loadgen    8-15    (pass --loadgen-cpuset 8-15; 4 P-cores, as before)
+#   inference  16-23   (8 E-cores; was P-cores 6-7. Measured use is under
+#                       1 core at these loads, and each attempt records the
+#                       simulator's service and queue times.)
+# Numbers taken on this layout are comparable with the standard one only as
+# far as the 2-vCPU control on this layout reproduces its run10 result.
+
+gatewayNodeSelector:
+  kubernetes.io/hostname: cezar-4090
+gatewayCpuAffinity: "0,2"
+
+loadgen:
+  nodeSelector:
+    kubernetes.io/hostname: cezar-4090
+
+inferbench:
+  nodeSelector:
+    kubernetes.io/hostname: cezar-4090
+
+inference:
+  replicas: 3
+  cpuAffinity: "16-23"
+  env:
+    WORKER_THREADS: "4"
+  resources:
+    requests: { cpu: "4", memory: 2Gi }
+    limits: { cpu: "4", memory: 2Gi }
+  strategy:
+    type: Recreate
+  nodeSelector:
+    kubernetes.io/hostname: cezar-4090

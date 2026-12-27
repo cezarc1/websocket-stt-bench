@@ -4,7 +4,6 @@ import java.time.Duration;
 import java.util.function.Function;
 import org.jspecify.annotations.Nullable;
 
-/** Env-var-backed configuration. Mirrors the Go gateway's {@code internal/config/config.go}. */
 public record Config(
         int port,
         String inferenceUrl,
@@ -19,7 +18,7 @@ public record Config(
     public static final int DEFAULT_PORT = 5000;
     public static final String DEFAULT_INFERENCE_URL = "http://inference-server:9000";
     public static final int DEFAULT_INFERENCE_TIMEOUT_MS = 2000;
-    public static final int DEFAULT_INFERENCE_HTTP_CLIENTS = 4;
+    public static final int DEFAULT_INFERENCE_HTTP_CLIENTS = 64;
     public static final int DEFAULT_CPU_PASSES = 4;
     public static final long DEFAULT_MODEL_DELAY_MS = 75;
     public static final long DEFAULT_FLUSH_INTERVAL_MS = 1000;
@@ -32,7 +31,6 @@ public record Config(
         return load(System::getenv);
     }
 
-    /** Visible for testing: injectable {@code getenv} lets tests build configs without mutating the process env. */
     public static Config load(Function<String, @Nullable String> getenv) {
         return new Config(
                 (int) envLong(getenv, "PORT", DEFAULT_PORT),

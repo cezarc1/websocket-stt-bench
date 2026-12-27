@@ -1,8 +1,8 @@
 //! STT inference server for the websocket-stt-bench harness.
 //!
-//! All three gateway implementations (Python/FastAPI, Elixir/Phoenix, Rust/Axum)
-//! call this service over HTTP/2 (h2c, cleartext) instead of computing inline.
-//! Centralizing the deterministic compute here:
+//! Every gateway implementation calls this service over HTTP/2 (h2c,
+//! cleartext) instead of computing inline. Centralizing the deterministic
+//! compute here:
 //!
 //! 1. Eliminates cross-runtime algorithm drift — one canonical FNV/RMS/ZC
 //!    implementation, shared by construction.
@@ -14,25 +14,33 @@
 //! headroom over any single gateway profile (cpus: 1.0 / 4.0). Combined with
 //! the compute being only ~30k integer ops per request, the server should
 //! never become the bottleneck under the benchmark's intended load. If it
-//! does, the partials' `inference_busy_us` field will surface it.
+//! does, the witness ledger shows it: `d_admit_us` (time queued for a permit)
+//! and `d_compute_end_us - d_compute_start_us` grow, and `GET /admin/status`
+//! reports `inflight` above `max_concurrent`.
+//!
+//! It is also the benchmark's independent witness
+//! (`docs/HARNESS_ARTIFACT_CONTRACT.md` §3 and §5): every request leaves one
+//! record in an in-memory ledger that the runner collects from a separate
+//! admin port, the transcript is keyed by a per-attempt run secret, and the
+//! simulated delay is a deterministic function of a per-attempt seed.
 
-use std::{env, net::SocketAddr, sync::Arc, time::Duration};
+mod admin;
+mod clock;
+mod delay;
+mod ledger;
+mod server;
+#[cfg(test)]
+mod tests;
 
-use axum::{
-    Router,
-    body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::{get, post},
-};
-use rand::RngExt;
-use rand_distr::{Distribution, LogNormal};
-use serde::Serialize;
-use stt_stub::compute_stub;
-use tokio::{sync::Semaphore, task, time::sleep};
-use tracing::{info, warn};
+use std::{env, net::SocketAddr};
+
+use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt};
+
+use crate::{
+    delay::DelayParams,
+    server::{Config, Shared},
+};
 
 const DEFAULT_CPU_PASSES: u32 = 4;
 const DEFAULT_MODEL_DELAY_MS: f64 = 75.0;
@@ -41,37 +49,8 @@ const DEFAULT_LONGTAIL_PROB: f64 = 0.01;
 const DEFAULT_LONGTAIL_MULT: f64 = 3.0;
 const DEFAULT_BATCH_WAIT_MAX_MS: f64 = 20.0;
 const DEFAULT_MAX_CONCURRENT: usize = 64;
-const CPU_PASSES_HEADER: &str = "x-cpu-passes";
-
-#[derive(Clone)]
-struct ServerState {
-    default_cpu_passes: u32,
-    // Median compute time (log-normal location parameter is ln(this)).
-    model_delay_ms: f64,
-    // Log-normal sigma. ~0.15 gives ~1.4× spread between p50 and p99.
-    jitter_sigma: f64,
-    // Probability that a request hits the long tail (CUDA recompile, GC, etc.).
-    longtail_prob: f64,
-    // Multiplier applied to the sampled latency on a long-tail event.
-    longtail_mult: f64,
-    // Triton-style batch window: each request waits a uniform-random share
-    // of this duration to simulate batch-formation queueing.
-    batch_wait_max_ms: f64,
-    // Max concurrent inference requests; beyond this, requests queue. Models
-    // a single GPU's stream cap.
-    concurrency_sem: Arc<Semaphore>,
-    max_concurrent: usize,
-}
-
-#[derive(Serialize)]
-struct InferResponse {
-    rms: f64,
-    zero_crossings: u64,
-    checksum: u32,
-    samples: u64,
-    transcript: &'static str,
-    audio_bytes: u64,
-}
+const DEFAULT_PORT: u16 = 9000;
+const DEFAULT_ADMIN_PORT: u16 = 9001;
 
 fn main() {
     let workers = resolve_worker_threads();
@@ -93,125 +72,59 @@ async fn async_main(workers: usize) {
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
         .init();
 
-    let max_concurrent = env_parsed::<usize>("MODEL_MAX_CONCURRENT", DEFAULT_MAX_CONCURRENT).max(1);
-    let state = ServerState {
+    let config = Config {
         default_cpu_passes: env_parsed::<u32>("CPU_PASSES", DEFAULT_CPU_PASSES),
-        model_delay_ms: env_parsed::<f64>("MODEL_DELAY_MS", DEFAULT_MODEL_DELAY_MS),
-        jitter_sigma: env_parsed::<f64>("MODEL_JITTER_SIGMA", DEFAULT_JITTER_SIGMA),
-        longtail_prob: env_parsed::<f64>("MODEL_LONGTAIL_PROB", DEFAULT_LONGTAIL_PROB),
-        longtail_mult: env_parsed::<f64>("MODEL_LONGTAIL_MULT", DEFAULT_LONGTAIL_MULT),
-        batch_wait_max_ms: env_parsed::<f64>("MODEL_BATCH_WAIT_MAX_MS", DEFAULT_BATCH_WAIT_MAX_MS),
-        concurrency_sem: Arc::new(Semaphore::new(max_concurrent)),
-        max_concurrent,
+        delay: DelayParams {
+            model_delay_ms: env_parsed::<f64>("MODEL_DELAY_MS", DEFAULT_MODEL_DELAY_MS),
+            jitter_sigma: env_parsed::<f64>("MODEL_JITTER_SIGMA", DEFAULT_JITTER_SIGMA),
+            longtail_prob: env_parsed::<f64>("MODEL_LONGTAIL_PROB", DEFAULT_LONGTAIL_PROB),
+            longtail_mult: env_parsed::<f64>("MODEL_LONGTAIL_MULT", DEFAULT_LONGTAIL_MULT),
+            batch_wait_max_ms: env_parsed::<f64>(
+                "MODEL_BATCH_WAIT_MAX_MS",
+                DEFAULT_BATCH_WAIT_MAX_MS,
+            ),
+        },
+        max_concurrent: env_parsed::<usize>("MODEL_MAX_CONCURRENT", DEFAULT_MAX_CONCURRENT).max(1),
+        ledger_capacity: env_parsed::<usize>("LEDGER_CAPACITY", ledger::DEFAULT_CAPACITY),
     };
+    let state = Shared::new(config);
 
     info!(
         runtime = "stt-inference-server",
         rust = env!("CARGO_PKG_RUST_VERSION"),
         worker_threads = workers,
-        default_cpu_passes = state.default_cpu_passes,
-        model_delay_ms = state.model_delay_ms,
-        jitter_sigma = state.jitter_sigma,
-        longtail_prob = state.longtail_prob,
-        longtail_mult = state.longtail_mult,
-        batch_wait_max_ms = state.batch_wait_max_ms,
-        max_concurrent = state.max_concurrent,
+        default_cpu_passes = config.default_cpu_passes,
+        model_delay_ms = config.delay.model_delay_ms,
+        jitter_sigma = config.delay.jitter_sigma,
+        longtail_prob = config.delay.longtail_prob,
+        longtail_mult = config.delay.longtail_mult,
+        batch_wait_max_ms = config.delay.batch_wait_max_ms,
+        max_concurrent = config.max_concurrent,
+        ledger_capacity = config.ledger_capacity,
         "runtime_versions"
     );
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/infer", post(infer))
-        .with_state(state);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], env_parsed::<u16>("PORT", 9000)));
+    let addr = SocketAddr::from(([0, 0, 0, 0], env_parsed::<u16>("PORT", DEFAULT_PORT)));
+    let admin_addr = SocketAddr::from((
+        [0, 0, 0, 0],
+        env_parsed::<u16>("ADMIN_PORT", DEFAULT_ADMIN_PORT),
+    ));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("bind listener");
-
-    info!(%addr, "listening");
-    axum::serve(listener, app).await.expect("serve axum");
-}
-
-async fn health() -> &'static str {
-    "ok"
-}
-
-async fn infer(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    if !body.len().is_multiple_of(2) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "body length must be even (i16 PCM)",
-        ));
-    }
-
-    let cpu_passes = headers
-        .get(CPU_PASSES_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(state.default_cpu_passes);
-
-    // Acquire a "GPU stream" slot; queues if the simulated GPU is at max
-    // concurrency. This is what makes p99 spike at saturation.
-    let _permit = state
-        .concurrency_sem
-        .acquire()
+    let admin_listener = tokio::net::TcpListener::bind(admin_addr)
         .await
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "concurrency sem closed"))?;
+        .expect("bind admin listener");
 
-    let result = task::spawn_blocking(move || compute_stub(&body, cpu_passes))
-        .await
-        .map_err(|error| {
-            warn!(%error, "compute task panicked");
-            (StatusCode::INTERNAL_SERVER_ERROR, "compute failed")
-        })?;
-
-    sleep(sample_latency(&state)).await;
-
-    let response = InferResponse {
-        rms: result.rms,
-        zero_crossings: result.zero_crossings,
-        checksum: result.checksum,
-        samples: result.samples,
-        transcript: result.transcript,
-        audio_bytes: result.audio_bytes,
-    };
-
-    Ok(axum::Json(response))
-}
-
-/// Sample a per-request "GPU latency" from a model that combines:
-/// - `batch_wait`: uniform 0..max — Triton-style batch-formation queueing.
-/// - `compute`: log-normal around `model_delay_ms` — real GPU compute jitter.
-/// - `longtail`: small probability of a multiplicative spike — CUDA recompile,
-///   memory defrag, host-side stall.
-fn sample_latency(state: &ServerState) -> Duration {
-    let mut rng = rand::rng();
-
-    let batch_wait = if state.batch_wait_max_ms > 0.0 {
-        rng.random_range(0.0..state.batch_wait_max_ms)
-    } else {
-        0.0
-    };
-
-    let mut compute = if state.jitter_sigma > 0.0 {
-        let dist = LogNormal::new(state.model_delay_ms.ln(), state.jitter_sigma)
-            .expect("valid log-normal parameters");
-        dist.sample(&mut rng)
-    } else {
-        state.model_delay_ms
-    };
-
-    if state.longtail_prob > 0.0 && rng.random_bool(state.longtail_prob.clamp(0.0, 1.0)) {
-        compute *= state.longtail_mult;
+    info!(%addr, %admin_addr, "listening");
+    let admin = tokio::spawn({
+        let app = admin::router(state.clone());
+        async move { axum::serve(admin_listener, app).await }
+    });
+    tokio::select! {
+        result = axum::serve(listener, server::router(state)) => result.expect("serve axum"),
+        result = admin => result.expect("admin task").expect("serve admin"),
     }
-
-    let total_ms = (batch_wait + compute).max(0.0);
-    Duration::from_secs_f64(total_ms / 1000.0)
 }
 
 fn resolve_worker_threads() -> usize {

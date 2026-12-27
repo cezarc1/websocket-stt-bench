@@ -146,9 +146,17 @@ const NOISE_HALF: i32 = 256;
 /// Python port for cross-checking goldens:
 /// `services/python-fastapi/tests/golden.py::loadgen_frame_payload`.
 pub fn frame_payload(session_id: usize, seq: u64) -> Vec<u8> {
+    frame_payload_seeded(0, session_id, seq)
+}
+
+/// [`frame_payload`] under a per-run workload seed
+/// (`docs/HARNESS_ARTIFACT_CONTRACT.md` §3), so audio differs between runs and
+/// a result cached from one run is wrong in the next. Seed 0 is exactly
+/// `frame_payload` because `mix64(0) == 0`.
+pub fn frame_payload_seeded(seed: u64, session_id: usize, seq: u64) -> Vec<u8> {
     const _: () = assert!(FRAME_BYTES == SAMPLES_PER_FRAME * 2 && FRAME_BYTES.is_multiple_of(8));
     let mut out = [0_u8; FRAME_BYTES];
-    let mut state = mix64(mix64(session_id as u64) ^ seq);
+    let mut state = mix64(mix64(session_id as u64 ^ mix64(seed)) ^ seq);
     let mut carrier = (state % SAW_PERIOD as u64) as i32;
     for chunk in out.chunks_exact_mut(8) {
         state = state.wrapping_add(SPLITMIX_GAMMA);
@@ -175,6 +183,22 @@ mod tests {
         let payload = frame_payload(7, 11);
         assert_eq!(payload.len(), FRAME_BYTES);
         assert_ne!(payload, frame_payload(7, 12));
+    }
+
+    #[test]
+    fn a_workload_seed_changes_every_frame_and_zero_is_legacy() {
+        assert_eq!(frame_payload_seeded(0, 7, 11), frame_payload(7, 11));
+        let seed = 0x00C0_FFEE_D00D_F00D;
+        for (session, seq) in [(0_usize, 1_u64), (7, 11), (9_099, 4_500)] {
+            assert_ne!(
+                frame_payload_seeded(seed, session, seq),
+                frame_payload(session, seq)
+            );
+            assert_ne!(
+                frame_payload_seeded(seed, session, seq),
+                frame_payload_seeded(seed + 1, session, seq)
+            );
+        }
     }
 
     /// The old linear generator repeated every 125 frames and made frame

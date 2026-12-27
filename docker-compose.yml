@@ -98,6 +98,19 @@ x-ocaml-websocket-build: &ocaml-websocket-build
     OPAM_BASE_IMAGE: "ocaml/opam:debian-12-ocaml-5.4@sha256:32b5cf76c63c12391c01c177a03a3ea8dbc1b53272e64da36e8493d7a09d7530"
     DEBIAN_RUNTIME_IMAGE: "debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
 
+x-ocaml-stock-epoll-build: &ocaml-stock-epoll-build
+  context: .
+  dockerfile: docker/ocaml-epoll.Dockerfile
+  # Same source tree as *ocaml-epoll-build (services/ocaml-oxcaml-epoll),
+  # compiled with stock OCaml 5.4.1 instead of OxCaml. Library pins match
+  # what the OxCaml image resolves.
+  args:
+    OPAM_BASE_IMAGE: "ocaml/opam:debian-12-ocaml-5.4@sha256:32b5cf76c63c12391c01c177a03a3ea8dbc1b53272e64da36e8493d7a09d7530"
+    DEBIAN_RUNTIME_IMAGE: "debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
+    DUNE_VERSION: "3.24.2"
+    YOJSON_VERSION: "2.2.2"
+    ALCOTEST_VERSION: "1.9.0"
+
 # FLUSH_INTERVAL_MS: gateway-to-inference batch cadence. Clients still upload
 # 20 ms PCM frames immediately, but gateways flush larger per-session batches
 # to reduce backend request overhead. The primary benchmark profile uses 1000 ms.
@@ -150,7 +163,7 @@ x-typescript-env: &typescript-env
   FLUSH_PHASE_JITTER_MS: "1000"
   INFERENCE_URL: "http://inference-server:9000"
   PORT: "7000"
-  BUN_CONFIG_MAX_HTTP_REQUESTS: "4096"
+  INFERENCE_HTTP_CLIENTS: "32"
 
 x-go-env: &go-env
   CPU_PASSES: "4"
@@ -164,7 +177,7 @@ x-go-env: &go-env
 x-java-env: &java-env
   CPU_PASSES: "4"
   MODEL_DELAY_MS: "75"
-  INFERENCE_HTTP_CLIENTS: "4"
+  INFERENCE_HTTP_CLIENTS: "64"
   FLUSH_INTERVAL_MS: "1000"
   FLUSH_PHASE_JITTER_MS: "1000"
   PORT: "5000"
@@ -215,7 +228,7 @@ x-ocaml-epoll-env: &ocaml-epoll-env
   MODEL_DELAY_MS: "75"
   # HTTP/1.1 pool slots are non-multiplexed; keep this wide enough that the
   # epoll experiment measures gateway CPU, not client-side inference queueing.
-  INFERENCE_HTTP_CLIENTS: "1024"
+  INFERENCE_HTTP_CLIENTS: "2048"
   FLUSH_INTERVAL_MS: "1000"
   FLUSH_PHASE_JITTER_MS: "1000"
   PORT: "9200"
@@ -630,6 +643,22 @@ services:
       WORKER_THREADS: "4"
     ports:
       - "9201:9200"
+
+  # The OxCaml epoll gateway's source built with stock OCaml 5.4.1: same
+  # .ml/.c files, dune profile, flags and environment as
+  # ocaml-oxcaml-epoll-single, so the pair isolates the compiler.
+  ocaml-epoll-single:
+    <<: *app-single
+    mem_limit: 2g
+    profiles: ["single"]
+    build: *ocaml-stock-epoll-build
+    depends_on: *needs-inference
+    environment:
+      <<: *ocaml-epoll-env
+      PORT: "9300"
+      WORKER_THREADS: "1"
+    ports:
+      - "9301:9300"
 
   # Stock OCaml 5.4.1 + Async raw WebSocket gateway for upstream-OCaml
   # behavior without the OxCaml compiler/runtime fork.

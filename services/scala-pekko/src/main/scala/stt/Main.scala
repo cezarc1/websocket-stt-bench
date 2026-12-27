@@ -16,18 +16,16 @@ object Main:
 
     val inference = JdkHttpInferenceClient(
       baseUrl = config.inferenceUrl,
-      timeout = config.inferenceTimeout,
-      clientCount = config.inferenceHttpClients
+      timeout = config.inferenceTimeout
     )
 
     log.info(
-      "runtime_versions runtime={} scala={} pekko={} inference_url={} flush_interval_ms={} inference_http_clients={}",
+      "runtime_versions runtime={} scala={} pekko={} inference_url={} flush_interval_ms={}",
       Config.RuntimeName,
       Config.RuntimeScalaVersion,
       org.apache.pekko.Version.current,
       config.inferenceUrl,
-      config.flushInterval.toMillis,
-      config.inferenceHttpClients
+      config.flushInterval.toMillis
     )
 
     Server.start(config, inference)

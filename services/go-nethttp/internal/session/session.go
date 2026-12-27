@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cezarc1/websocket-stt-bench/services/go-nethttp/internal/inference"
 	"github.com/cezarc1/websocket-stt-bench/services/go-nethttp/internal/protocol"
 	"github.com/coder/websocket"
 )
@@ -20,10 +19,9 @@ const (
 	ReasonTextAfterStart        = "expected binary PCM frames after start"
 	ReasonBadFrameSize          = "expected 640 byte PCM frame"
 	typicalBatch                = 50
-	// MaxMessageBytes caps how much of one message is read. The server sets
-	// the library read limit to the same value; readMessage stops one byte
-	// past it so an oversized message is classified (1003 / 1002) here
-	// instead of tripping coder/websocket's limit, which closes with 1009.
+	// Timer jitter makes some batches 51 or 52 frames; room for those without regrowing.
+	batchCapFrames = 64
+	// Oversized messages must be classified here (1003 / 1002), not hit the library limit (1009).
 	MaxMessageBytes = 8 * 1024
 )
 
@@ -43,19 +41,36 @@ type Runner interface {
 	Infer(ctx context.Context, body []byte, cpuPasses uint32) (protocol.Prediction, error)
 }
 
+// batch is the audio received since the last flush: the frames back to back,
+// already in the shape of the inference request body.
+type batch struct {
+	pcm      []byte
+	firstSeq uint64
+	frames   int
+	oldestAt time.Time
+	newestAt time.Time
+}
+
+func newBatch() batch {
+	return batch{pcm: make([]byte, 0, batchCapFrames*protocol.FrameBytes)}
+}
+
+func (b *batch) newestSeq() uint64 {
+	return b.firstSeq + uint64(b.frames) - 1
+}
+
 type Core struct {
 	config      Config
 	runner      Runner
 	outboxDepth int
 	inflight    chan struct{}
-	// limited is reused by readMessage (reader goroutine only) so capping
-	// the read adds no per-message allocation.
-	limited io.LimitedReader
+	// One byte longer than a frame, so an oversized message is seen without reading it all.
+	scratch [protocol.FrameBytes + 1]byte
 
 	mu      sync.Mutex
 	started bool
 	seq     uint64
-	buffer  []protocol.Frame
+	pending batch
 }
 
 func NewCore(config Config, runner Runner, outboxDepth int) *Core {
@@ -69,14 +84,14 @@ func NewCore(config Config, runner Runner, outboxDepth int) *Core {
 		runner:      runner,
 		outboxDepth: outboxDepth,
 		inflight:    inflight,
-		buffer:      make([]protocol.Frame, 0, typicalBatch),
+		pending:     newBatch(),
 	}
 }
 
 func (c *Core) bufferedFrames() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.buffer)
+	return c.pending.frames
 }
 
 func (c *Core) Run(ctx context.Context, conn *websocket.Conn, flushInterval, flushPhaseJitter time.Duration) {
@@ -86,7 +101,14 @@ func (c *Core) Run(ctx context.Context, conn *websocket.Conn, flushInterval, flu
 		_ = conn.CloseNow()
 	}()
 
-	if !c.readStart(ctx, conn) {
+	// The library registers a callback on the read context for every frame, which on a
+	// cancellable context locks its parent each time. Reads get one that cannot be
+	// cancelled; cancellation closes the socket instead, which ends the read.
+	stop := context.AfterFunc(ctx, func() { _ = conn.CloseNow() })
+	defer stop()
+	readCtx := context.Background()
+
+	if !c.readStart(readCtx, conn) {
 		return
 	}
 
@@ -95,7 +117,7 @@ func (c *Core) Run(ctx context.Context, conn *websocket.Conn, flushInterval, flu
 	go c.flushLoop(ctx, outbox, flushInterval, flushPhaseJitter)
 
 	for {
-		messageType, payload, err := c.readMessage(ctx, conn)
+		messageType, payload, err := c.readFrame(readCtx, conn)
 		if err != nil {
 			if status := websocket.CloseStatus(err); status == websocket.StatusNormalClosure || status == websocket.StatusGoingAway {
 				_ = conn.Close(websocket.StatusNormalClosure, "")
@@ -111,24 +133,30 @@ func (c *Core) Run(ctx context.Context, conn *websocket.Conn, flushInterval, flu
 	}
 }
 
-// readMessage is conn.Read with the payload capped at MaxMessageBytes+1, so
-// anything larger than MaxMessageBytes still reaches handleMessage as a
-// wrong-sized message. The library limit counts the same extra byte
-// (SetReadLimit(n) allows n+1), so it never fires here.
-func (c *Core) readMessage(ctx context.Context, conn *websocket.Conn) (websocket.MessageType, []byte, error) {
+// readFrame reads the next message into the connection's scratch buffer, which the next
+// call overwrites. A message longer than a frame comes back one byte too long and unread
+// past that, so it is classified here (1003 / 1002) and never reaches the library's limit.
+func (c *Core) readFrame(ctx context.Context, conn *websocket.Conn) (websocket.MessageType, []byte, error) {
 	messageType, reader, err := conn.Reader(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
-	c.limited.R = reader
-	c.limited.N = MaxMessageBytes + 1
-	payload, err := io.ReadAll(&c.limited)
-	c.limited.R = nil
-	return messageType, payload, err
+	n, err := io.ReadFull(reader, c.scratch[:])
+	// The bare sentinels mean the message ended before the scratch filled. A connection
+	// that dies mid-frame arrives wrapped by the library and must stay an error.
+	if err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // see above
+		err = nil
+	}
+	return messageType, c.scratch[:n], err
 }
 
+// readStart caps the payload at MaxMessageBytes+1 so the library's read limit (n+1) never fires.
 func (c *Core) readStart(ctx context.Context, conn *websocket.Conn) bool {
-	messageType, payload, err := c.readMessage(ctx, conn)
+	messageType, reader, err := conn.Reader(ctx)
+	if err != nil {
+		return false
+	}
+	payload, err := io.ReadAll(io.LimitReader(reader, MaxMessageBytes+1))
 	if err != nil {
 		return false
 	}
@@ -160,13 +188,13 @@ func (c *Core) handleMessage(messageType MessageType, payload []byte, receivedAt
 	}
 
 	c.seq++
-	copied := make([]byte, len(payload))
-	copy(copied, payload)
-	c.buffer = append(c.buffer, protocol.Frame{
-		Seq:        c.seq,
-		Payload:    copied,
-		ReceivedAt: receivedAt,
-	})
+	if c.pending.frames == 0 {
+		c.pending.firstSeq = c.seq
+		c.pending.oldestAt = receivedAt
+	}
+	c.pending.pcm = append(c.pending.pcm, payload...)
+	c.pending.frames++
+	c.pending.newestAt = receivedAt
 	return 0, "", false
 }
 
@@ -187,7 +215,7 @@ func (c *Core) flushLoop(ctx context.Context, outbox chan<- string, flushInterva
 		case <-timer.C:
 			now := time.Now()
 			flushLatenessMS := durationMS(now, expected)
-			_ = c.flushToOutbox(ctx, outbox, flushLatenessMS)
+			c.flushToOutbox(ctx, outbox, flushLatenessMS)
 
 			expected = expected.Add(flushInterval)
 			timer.Reset(maxDuration(0, time.Until(expected)))
@@ -195,25 +223,21 @@ func (c *Core) flushLoop(ctx context.Context, outbox chan<- string, flushInterva
 	}
 }
 
-func (c *Core) flushToOutbox(ctx context.Context, outbox chan<- string, flushLatenessMS float64) <-chan struct{} {
-	done := make(chan struct{})
+func (c *Core) flushToOutbox(ctx context.Context, outbox chan<- string, flushLatenessMS float64) {
 	if !c.tryAcquireInflight() {
-		close(done)
-		return done
+		return
 	}
 
 	batch := c.drainBuffer()
-	if len(batch) == 0 {
+	if batch.frames == 0 {
 		c.releaseInflight()
-		close(done)
-		return done
+		return
 	}
 
 	go func() {
-		defer close(done)
 		defer c.releaseInflight()
 
-		payload, ok := c.processBatch(ctx, batch, flushLatenessMS)
+		payload, ok := c.processBatch(ctx, &batch, flushLatenessMS)
 		if !ok {
 			return
 		}
@@ -222,7 +246,6 @@ func (c *Core) flushToOutbox(ctx context.Context, outbox chan<- string, flushLat
 		case <-ctx.Done():
 		}
 	}()
-	return done
 }
 
 func (c *Core) writeLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, outbox <-chan string) {
@@ -242,45 +265,23 @@ func (c *Core) writeLoop(ctx context.Context, cancel context.CancelFunc, conn *w
 	}
 }
 
-func (c *Core) processBatch(ctx context.Context, batch []protocol.Frame, flushLatenessMS float64) ([]byte, bool) {
-	oldest := batch[0]
-	newest := batch[len(batch)-1]
-	body := concatFrames(batch)
+func (c *Core) processBatch(ctx context.Context, batch *batch, flushLatenessMS float64) ([]byte, bool) {
 	startedAt := time.Now()
 
-	prediction, err := c.runner.Infer(ctx, body, c.config.CPUPasses)
+	prediction, err := c.runner.Infer(ctx, batch.pcm, c.config.CPUPasses)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, false
 		}
-		details := inference.AsDetails(err)
-		elapsedMS := durationMS(time.Now(), startedAt)
-		payload, marshalErr := protocol.MarshalErrorMessage(&protocol.ErrorMessage{
-			Type:                   protocol.ErrorType,
-			Stage:                  details.Stage,
-			Kind:                   details.Kind,
-			Message:                details.Message,
-			OldestFrameSeq:         oldest.Seq,
-			NewestFrameSeq:         newest.Seq,
-			Frames:                 len(batch),
-			AudioBytes:             uint64(len(body)),
-			OldestAgeMS:            durationMS(time.Now(), oldest.ReceivedAt),
-			NewestAgeMS:            durationMS(time.Now(), newest.ReceivedAt),
-			FlushLatenessMS:        flushLatenessMS,
-			InferenceElapsedMS:     &elapsedMS,
-			InflightGatewayBatches: 1,
-			GatewayBufferFrames:    c.bufferedFrames(),
-			InferenceStatus:        details.Status,
-			Retryable:              details.Retryable,
-		})
+		payload, marshalErr := marshalInferenceError(err, batch, startedAt, flushLatenessMS, c.bufferedFrames())
 		return payload, marshalErr == nil
 	}
 
 	partial := protocol.NewPartialMessage(
 		prediction,
-		oldest.Seq,
-		newest.Seq,
-		len(batch),
+		batch.firstSeq,
+		batch.newestSeq(),
+		batch.frames,
 		c.config.CPUPasses,
 		c.config.ModelDelayMS,
 		flushLatenessMS,
@@ -305,24 +306,18 @@ func (c *Core) releaseInflight() {
 	}
 }
 
-func (c *Core) drainBuffer() []protocol.Frame {
+// drainBuffer hands over the pending batch and starts a new one. The request body is the
+// batch's own buffer, so it gets a fresh one rather than being reused.
+func (c *Core) drainBuffer() batch {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if len(c.buffer) == 0 {
-		return nil
+	if c.pending.frames == 0 {
+		return batch{}
 	}
-	batch := c.buffer
-	c.buffer = make([]protocol.Frame, 0, typicalBatch)
-	return batch
-}
-
-func concatFrames(batch []protocol.Frame) []byte {
-	body := make([]byte, 0, len(batch)*protocol.FrameBytes)
-	for _, frame := range batch {
-		body = append(body, frame.Payload...)
-	}
-	return body
+	drained := c.pending
+	c.pending = newBatch()
+	return drained
 }
 
 func fromWebsocketType(messageType websocket.MessageType) MessageType {

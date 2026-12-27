@@ -24,5 +24,7 @@ RUN apt-get update \
 COPY --from=build /app/target/release/stt-inference-server /usr/local/bin/stt-inference-server
 
 ENV PORT=9000
-EXPOSE 9000
+# Admin listener (epoch, witness ledger, status); never behind the Service.
+ENV ADMIN_PORT=9001
+EXPOSE 9000 9001
 CMD ["stt-inference-server"]

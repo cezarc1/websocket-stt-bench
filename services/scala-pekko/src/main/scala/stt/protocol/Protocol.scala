@@ -1,7 +1,6 @@
 package stt.protocol
 
-import io.circe.derivation.{Configuration, ConfiguredEncoder}
-import io.circe.{Decoder, DecodingFailure, Encoder, Json}
+import io.circe.{Decoder, DecodingFailure, Encoder, Json, JsonObject}
 
 object Protocol:
   val FrameBytes: Int = 640
@@ -15,36 +14,22 @@ object Protocol:
   val ReasonBadFrameSize: String = "expected 640 byte PCM frame"
 
 enum ErrorStage(val wire: String):
-  case WebsocketReceive extends ErrorStage("websocket_receive")
-  case BatchFlush extends ErrorStage("batch_flush")
   case InferenceRequest extends ErrorStage("inference_request")
   case InferenceResponseParse extends ErrorStage("inference_response_parse")
-  case WebsocketSend extends ErrorStage("websocket_send")
 
 object ErrorStage:
   given Encoder[ErrorStage] = Encoder[String].contramap(_.wire)
 
 enum ErrorKind(val wire: String):
   case Timeout extends ErrorKind("timeout")
-  case PoolTimeout extends ErrorKind("pool_timeout")
   case Http5xx extends ErrorKind("http_5xx")
   case Http429 extends ErrorKind("http_429")
   case ConnectionReset extends ErrorKind("connection_reset")
   case ParseError extends ErrorKind("parse_error")
-  case SendError extends ErrorKind("send_error")
 
 object ErrorKind:
   given Encoder[ErrorKind] = Encoder[String].contramap(_.wire)
 
-/** Strict snake_case decoder configuration shared by inbound wire types. */
-private object DecoderConfig:
-  given Configuration = Configuration.default.withSnakeCaseMemberNames.withStrictDecoding
-
-/** Strict snake_case encoder configuration shared by outbound wire types. */
-private object EncoderConfig:
-  given Configuration = Configuration.default.withSnakeCaseMemberNames
-
-/** First message the client sends on a fresh WebSocket. */
 final case class StartMessage(`type`: String)
 
 object StartMessage:
@@ -61,7 +46,6 @@ object StartMessage:
         }
   }
 
-/** Inference server response. Decoded strictly: unknown fields are rejected. */
 final case class InferResponse(
     rms: Double,
     zeroCrossings: Long,
@@ -72,8 +56,6 @@ final case class InferResponse(
 )
 
 object InferResponse:
-  import EncoderConfig.given
-
   private val expectedFields = Set("rms", "zero_crossings", "checksum", "samples", "transcript", "audio_bytes")
 
   given Decoder[InferResponse] = Decoder.instance { c =>
@@ -91,11 +73,6 @@ object InferResponse:
         yield InferResponse(rms, zeroCrossings, checksum, samples, transcript, audioBytes)
   }
 
-  given Encoder[InferResponse] = ConfiguredEncoder.derived[InferResponse]
-
-/** `partial` message sent back on each successful flush. Field order is wire-compatible with the Rust/Go/Java gateways
-  * via {@link ConfiguredEncoder} and the declared case-class order.
-  */
 final case class PartialMessage(
     `type`: String,
     oldestFrameSeq: Long,
@@ -114,8 +91,25 @@ final case class PartialMessage(
 )
 
 object PartialMessage:
-  import EncoderConfig.given
-  given Encoder[PartialMessage] = ConfiguredEncoder.derived[PartialMessage]
+
+  given Encoder.AsObject[PartialMessage] = Encoder.AsObject.instance { p =>
+    JsonObject(
+      "type" -> Json.fromString(p.`type`),
+      "oldest_frame_seq" -> Json.fromLong(p.oldestFrameSeq),
+      "newest_frame_seq" -> Json.fromLong(p.newestFrameSeq),
+      "frames" -> Json.fromInt(p.frames),
+      "rms" -> Json.fromDoubleOrNull(p.rms),
+      "zero_crossings" -> Json.fromLong(p.zeroCrossings),
+      "checksum" -> Json.fromLong(p.checksum),
+      "samples" -> Json.fromLong(p.samples),
+      "transcript" -> Json.fromString(p.transcript),
+      "audio_bytes" -> Json.fromLong(p.audioBytes),
+      "cpu_passes" -> Json.fromInt(p.cpuPasses),
+      "model_delay_ms" -> Json.fromLong(p.modelDelayMs),
+      "flush_lateness_ms" -> Json.fromDoubleOrNull(p.flushLatenessMs),
+      "inflight_model_jobs" -> Json.fromInt(p.inflightModelJobs)
+    )
+  }
 
   def of(
       infer: InferResponse,
@@ -142,7 +136,6 @@ object PartialMessage:
     inflightModelJobs = 0
   )
 
-/** `error` message emitted when the gateway fails to produce a partial for a batch. */
 final case class ErrorMessage(
     `type`: String,
     stage: ErrorStage,
@@ -163,23 +156,24 @@ final case class ErrorMessage(
 )
 
 object ErrorMessage:
-  given Configuration = Configuration.default.withSnakeCaseMemberNames
 
-  // ConfiguredEncoder drops None-valued fields by default; we inject JSON null for the two
-  // Optional fields so the wire shape matches Rust/Go/Java (which serialize null explicitly).
-  given Encoder[ErrorMessage] = ConfiguredEncoder.derived[ErrorMessage].mapJson { json =>
-    List("inference_elapsed_ms", "inference_status").foldLeft(json) { (acc, key) =>
-      if acc.hcursor.downField(key).succeeded then acc
-      else acc.deepMerge(Json.obj(key -> Json.Null))
-    }
+  given Encoder.AsObject[ErrorMessage] = Encoder.AsObject.instance { e =>
+    JsonObject(
+      "type" -> Json.fromString(e.`type`),
+      "stage" -> Json.fromString(e.stage.wire),
+      "kind" -> Json.fromString(e.kind.wire),
+      "message" -> Json.fromString(e.message),
+      "oldest_frame_seq" -> Json.fromLong(e.oldestFrameSeq),
+      "newest_frame_seq" -> Json.fromLong(e.newestFrameSeq),
+      "frames" -> Json.fromInt(e.frames),
+      "audio_bytes" -> Json.fromLong(e.audioBytes),
+      "oldest_age_ms" -> Json.fromDoubleOrNull(e.oldestAgeMs),
+      "newest_age_ms" -> Json.fromDoubleOrNull(e.newestAgeMs),
+      "flush_lateness_ms" -> Json.fromDoubleOrNull(e.flushLatenessMs),
+      "inference_elapsed_ms" -> e.inferenceElapsedMs.fold(Json.Null)(Json.fromDoubleOrNull),
+      "inflight_gateway_batches" -> Json.fromInt(e.inflightGatewayBatches),
+      "gateway_buffer_frames" -> Json.fromInt(e.gatewayBufferFrames),
+      "inference_status" -> e.inferenceStatus.fold(Json.Null)(Json.fromInt),
+      "retryable" -> Json.fromBoolean(e.retryable)
+    )
   }
-
-/** Sealed dispatch shape for the actor's outbox. */
-enum OutboundMessage:
-  case Partial(message: PartialMessage)
-  case Error(message: ErrorMessage)
-
-/** Internal per-frame state captured at WS receive time. Not on the wire. {@code receivedAtNanos} is a
-  * [[System.nanoTime]] reading — relative elapsed-millis math only, never an absolute time.
-  */
-final case class Frame(seq: Long, payload: Array[Byte], receivedAtNanos: Long)

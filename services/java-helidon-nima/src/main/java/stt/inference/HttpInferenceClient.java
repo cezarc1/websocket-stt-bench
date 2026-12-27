@@ -6,7 +6,6 @@ import io.helidon.http.HeaderNames;
 import io.helidon.http.Status;
 import io.helidon.webclient.api.HttpClientResponse;
 import io.helidon.webclient.api.WebClient;
-import io.helidon.webclient.http2.Http2ClientProtocolConfig;
 import java.io.IOException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
@@ -15,7 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -23,64 +22,70 @@ import stt.protocol.ErrorKind;
 import stt.protocol.ErrorStage;
 import stt.protocol.InferResponse;
 
-/**
- * Pool of HTTP/2 (h2c, prior-knowledge) Helidon WebClient instances for posting batched PCM to the
- * shared inference server. Round-robin selection mirrors the Go gateway.
- */
+/// Posts batched PCM to the inference server over HTTP/1.1 with keep-alive. Holds `clientCount`
+/// Helidon WebClients, each with its own connection pool and capped at
+/// [#MAX_REQUESTS_PER_CLIENT] concurrent requests; HTTP/1.1 carries one request per connection, so
+/// each client has at most that many connections in use. Calls rotate across clients, skipping a
+/// client with no free slot.
 public final class HttpInferenceClient implements Inference {
 
     public static final String CPU_PASSES_HEADER = "x-cpu-passes";
     private static final HeaderName CPU_PASSES = HeaderNames.create(CPU_PASSES_HEADER);
     private static final String INFER_PATH = "/infer";
+    static final int MAX_REQUESTS_PER_CLIENT = 200;
 
     private final List<WebClient> clients;
+    private final List<Semaphore> slots;
     private final ObjectMapper jsonMapper;
     private final AtomicLong next = new AtomicLong();
 
     public HttpInferenceClient(String baseUrl, Duration timeout, int clientCount, ObjectMapper jsonMapper) {
         var n = Math.max(1, clientCount);
         this.clients = new ArrayList<>(n);
+        this.slots = new ArrayList<>(n);
         for (var i = 0; i < n; i++) {
+            slots.add(new Semaphore(MAX_REQUESTS_PER_CLIENT));
             clients.add(WebClient.builder()
                     .baseUri(baseUrl)
+                    .shareConnectionCache(false)
                     .readTimeout(timeout)
                     .connectTimeout(timeout)
-                    .addProtocolConfig(Http2ClientProtocolConfig.builder()
-                            .priorKnowledge(true)
-                            .build())
                     .build());
         }
         this.jsonMapper = jsonMapper;
     }
 
-    /// Message of the exception Helidon 4.3.0 `IdleInputStream.endIdle` throws (wrapping an
-    /// `ExecutionException`) when a pooled HTTP/1.1 connection is reused during its idle monitor's
-    /// last 101 ms read: that read times out even though reuse cancelled the monitor, so the request
-    /// fails although it was healthy. It strikes when a connection sits idle for ~the read timeout
-    /// (2 s by default), which 1 s flush phase jitter makes reachable.
-    private static final String IDLE_MONITOR_RACE = "Exception in socket monitor thread.";
-
-    /// Posts once; if Helidon's idle-monitor race (above) killed a reused connection, posts once more
-    /// on a fresh one (the dead connection is marked closed and never pooled again). Inference is a
-    /// pure function of the body, so re-sending is safe, and this stays one call at a time per session.
+    /// Never re-sends: a failed call (e.g. Helidon's idle-monitor race on a reused connection) may
+    /// already be running on the inference server, and a second request for the same session would
+    /// overlap it.
     @Override
     public InferResponse infer(byte[] body, int cpuPasses) {
         try {
             return post(body, cpuPasses);
-        } catch (RuntimeException first) {
-            if (!lostIdleMonitorRace(first)) {
-                throw classify(first);
-            }
-        }
-        try {
-            return post(body, cpuPasses);
-        } catch (RuntimeException retryErr) {
-            throw classify(retryErr);
+        } catch (RuntimeException err) {
+            throw classify(err);
         }
     }
 
     private InferResponse post(byte[] body, int cpuPasses) {
-        try (HttpClientResponse response = pick().post()
+        var start = Math.floorMod(next.getAndIncrement(), clients.size());
+        var index = start;
+        while (!slots.get(index).tryAcquire()) {
+            index = (index + 1) % clients.size();
+            if (index == start) {
+                slots.get(index).acquireUninterruptibly();
+                break;
+            }
+        }
+        try {
+            return post(clients.get(index), body, cpuPasses);
+        } finally {
+            slots.get(index).release();
+        }
+    }
+
+    private InferResponse post(WebClient client, byte[] body, int cpuPasses) {
+        try (HttpClientResponse response = client.post()
                 .path(INFER_PATH)
                 .header(CPU_PASSES, Integer.toString(cpuPasses))
                 .submit(body)) {
@@ -102,17 +107,8 @@ public final class HttpInferenceClient implements Inference {
         }
     }
 
-    private static boolean lostIdleMonitorRace(Throwable err) {
-        return Stream.iterate(err, Objects::nonNull, Throwable::getCause)
-                .anyMatch(t -> IDLE_MONITOR_RACE.equals(t.getMessage()) && t.getCause() instanceof ExecutionException);
-    }
-
     private static InferenceException classify(RuntimeException err) {
         return err instanceof InferenceException classified ? classified : classifyRequest(err);
-    }
-
-    private WebClient pick() {
-        return clients.get(Math.floorMod(next.getAndIncrement(), clients.size()));
     }
 
     private static InferenceException classifyStatus(int code) {

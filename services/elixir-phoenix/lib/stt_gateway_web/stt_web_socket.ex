@@ -3,16 +3,13 @@ defmodule SttGatewayWeb.SttWebSocket do
 
   @behaviour WebSock
 
+  alias SttGateway.Inference.Request
   alias SttGateway.Protocol.ErrorMessage
   alias SttGateway.Protocol.PartialMessage
   alias SttGateway.Protocol.StartMessage
   alias SttGatewayWeb.SttWebSocket.State
 
   @frame_bytes 640
-  @default_flush_interval_ms 1_000
-  @default_cpu_passes 4
-  @default_model_delay_ms 75
-  @default_flush_phase_jitter_ms 0
   @close_protocol_error 1002
   @close_unsupported_data 1003
   @close_try_again_later 1013
@@ -24,23 +21,23 @@ defmodule SttGatewayWeb.SttWebSocket do
   @spec init(list()) :: {:ok, State.t()}
   @impl true
   def init(_opts) do
-    flush_interval_ms = max(env_int("FLUSH_INTERVAL_MS", @default_flush_interval_ms), 1)
-    flush_phase_jitter_ms = env_int("FLUSH_PHASE_JITTER_MS", @default_flush_phase_jitter_ms)
+    settings = SttGateway.Config.get()
+    names = settings.finch_names
 
     {:ok,
      %State{
-       cpu_passes: env_int("CPU_PASSES", @default_cpu_passes),
-       model_delay_ms: env_int("MODEL_DELAY_MS", @default_model_delay_ms),
-       flush_interval_ms: flush_interval_ms,
-       flush_phase_jitter_ms: flush_phase_jitter_ms,
+       cpu_passes: settings.cpu_passes,
+       model_delay_ms: settings.model_delay_ms,
+       flush_interval_ms: settings.flush_interval_ms,
+       flush_phase_jitter_ms: settings.flush_phase_jitter_ms,
        max_buffered_frames:
          max_buffered_frames(
-           flush_interval_ms,
-           flush_phase_jitter_ms,
+           settings.flush_interval_ms,
+           settings.flush_phase_jitter_ms,
            SttGateway.Inference.receive_timeout_ms()
          ),
-       inference_url: Application.fetch_env!(:stt_gateway, :inference_url),
-       finch_name: SttGateway.Application.finch_name()
+       infer_request: settings.infer_request,
+       finch_name: elem(names, :erlang.phash2(self(), tuple_size(names)))
      }}
   end
 
@@ -50,7 +47,6 @@ defmodule SttGatewayWeb.SttWebSocket do
   def handle_in({payload, [opcode: :text]}, %State{next_due_us: nil} = state) do
     case StartMessage.from_json(payload) do
       {:ok, %StartMessage{}} ->
-        # One-time phase jitter de-syncs sessions that connect in a burst.
         initial_delay_ms = state.flush_interval_ms + jitter_offset_ms(state.flush_phase_jitter_ms)
         next_due_us = System.monotonic_time(:microsecond) + initial_delay_ms * 1000
         Process.send_after(self(), :flush, initial_delay_ms)
@@ -70,20 +66,34 @@ defmodule SttGatewayWeb.SttWebSocket do
     do: close(state, @close_protocol_error, "first message must be start")
 
   @impl true
+  def handle_in({payload, [opcode: :binary]}, %State{buffered: 0} = state)
+      when byte_size(payload) == @frame_bytes do
+    now_us = System.monotonic_time(:microsecond)
+
+    {:ok,
+     %{
+       state
+       | seq: state.seq + 1,
+         pcm: payload,
+         buffered: 1,
+         oldest_at_us: now_us,
+         newest_at_us: now_us
+     }}
+  end
+
+  @impl true
   def handle_in(
         {payload, [opcode: :binary]},
         %State{buffered: buffered, max_buffered_frames: max_buffered} = state
       )
       when byte_size(payload) == @frame_bytes and buffered < max_buffered do
-    seq = state.seq + 1
-    received_at_us = System.monotonic_time(:microsecond)
-
     {:ok,
      %{
        state
-       | seq: seq,
-         buffer: [{seq, payload, received_at_us} | state.buffer],
-         buffered: buffered + 1
+       | seq: state.seq + 1,
+         pcm: <<state.pcm::binary, payload::binary>>,
+         buffered: buffered + 1,
+         newest_at_us: System.monotonic_time(:microsecond)
      }}
   end
 
@@ -120,7 +130,7 @@ defmodule SttGatewayWeb.SttWebSocket do
     payload =
       result
       |> PartialMessage.new!(full_context)
-      |> PartialMessage.to_json!()
+      |> JSON.encode!()
 
     {:push, {:text, payload}, %{state | busy?: false}}
   end
@@ -143,49 +153,40 @@ defmodule SttGatewayWeb.SttWebSocket do
         newest_age_ms: (now_us - context.newest_received_at_us) / 1000.0,
         flush_lateness_ms: context.flush_lateness_ms,
         inference_elapsed_ms: error_payload.inference_elapsed_ms,
-        # Always 1: one-inflight-per-connection invariant from CLAUDE.md.
         inflight_gateway_batches: 1,
         gateway_buffer_frames: state.buffered,
         inference_status: error_payload.inference_status,
         retryable: error_payload.retryable
       })
-      |> ErrorMessage.to_json!()
+      |> JSON.encode!()
 
     {:push, {:text, payload}, %{state | busy?: false}}
   end
 
   @spec do_flush(State.t(), integer(), float()) :: {:ok, State.t()}
-  defp do_flush(%State{buffer: []} = state, next_due_us, _lateness),
+  defp do_flush(%State{buffered: 0} = state, next_due_us, _lateness),
     do: {:ok, %{state | next_due_us: next_due_us}}
 
   defp do_flush(%State{busy?: true} = state, next_due_us, _lateness),
     do: {:ok, %{state | next_due_us: next_due_us}}
 
   defp do_flush(state, next_due_us, flush_lateness_ms) do
-    # state.buffer is in reverse-receive order, so its head is the newest
-    # frame. Read it before reversing to avoid an O(n) List.last walk per
-    # flush on the success path.
-    {_, _, newest_received_at_us} = hd(state.buffer)
-    batch = Enum.reverse(state.buffer)
-    {oldest_seq, _, oldest_received_at_us} = hd(batch)
-
-    SttGateway.Inference.request_async(
-      Enum.map(batch, fn {_seq, payload, _ts} -> payload end),
-      state.cpu_passes,
-      %{
-        oldest_seq: oldest_seq,
+    SttGateway.Inference.request_async(%Request{
+      body: state.pcm,
+      context: %{
+        oldest_seq: state.seq - state.buffered + 1,
         newest_seq: state.seq,
-        frames: state.seq - oldest_seq + 1,
+        frames: state.buffered,
         flush_lateness_ms: flush_lateness_ms,
-        oldest_received_at_us: oldest_received_at_us,
-        newest_received_at_us: newest_received_at_us
+        oldest_received_at_us: state.oldest_at_us,
+        newest_received_at_us: state.newest_at_us
       },
-      self(),
-      state.inference_url,
-      state.finch_name
-    )
+      caller: self(),
+      template: state.infer_request,
+      finch_name: state.finch_name
+    })
 
-    {:ok, %{state | buffer: [], buffered: 0, next_due_us: next_due_us, busy?: true}}
+    {:ok, %{state | pcm: <<>>, buffered: 0, next_due_us: next_due_us, busy?: true}}
   end
 
   @doc """
@@ -213,14 +214,6 @@ defmodule SttGatewayWeb.SttWebSocket do
   @spec terminate(term(), State.t()) :: :ok
   @impl true
   def terminate(_reason, _state), do: :ok
-
-  @spec env_int(String.t(), integer()) :: integer()
-  defp env_int(name, default) do
-    case System.get_env(name) do
-      nil -> default
-      value -> String.to_integer(value)
-    end
-  end
 
   @spec jitter_offset_ms(non_neg_integer()) :: non_neg_integer()
   defp jitter_offset_ms(0), do: 0

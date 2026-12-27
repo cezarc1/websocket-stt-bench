@@ -1,12 +1,3 @@
-"""Numeric-equivalence gate for compute_stub.
-
-Failing this test means the Python implementation drifted from the Rust
-and Elixir reference implementations — the load-generator's checksum
-oracle would start flagging Python partials. Treat as P0.
-"""
-
-from __future__ import annotations
-
 import math
 
 import pytest
@@ -39,7 +30,6 @@ def test_baseline_matches_golden() -> None:
 
 @pytest.mark.parametrize(("key", "want"), LOADGEN_GOLDENS.items(), ids=str)
 def test_loadgen_frame_payload_goldens(key: tuple[int, int, int], want: tuple) -> None:
-    """Cross-checks the Rust loadgen goldens against this reference stub."""
     session_id, oldest, newest = key
     frames = [
         Frame(seq=seq, payload=loadgen_frame_payload(session_id, seq))

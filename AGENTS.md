@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This repo benchmarks streaming STT gateways behind one WebSocket protocol. Root orchestration: `justfile`, `docker-compose.yml`, `versions.lock.toml`, `docker/`, `scripts/`, and `results/`. Gateway services live in `services/rust-axum/src`, `services/go-nethttp`, `services/typescript-bun/src`, `services/python-fastapi/app`, `services/elixir-phoenix/lib`, and `services/ocaml-oxcaml/{lib,bin,test}`; the shared Rust inference compute is in `services/inference-server/src`; the Rust load generator is in `loadgen/rust`. Current tests live beside each service (`services/go-nethttp/internal/**`, `services/typescript-bun/tests`, `services/elixir-phoenix/test`, `services/ocaml-oxcaml/test`); add Rust tests near crate code and Python tests under `services/python-fastapi/tests`.
+This repo benchmarks streaming STT gateways behind one WebSocket protocol. Root orchestration: `justfile`, `docker-compose.yml`, `versions.lock.toml`, `docker/`, `scripts/`, and `results/`. Gateway services live one per directory under `services/` (thirteen of them, for example `services/rust-axum/src`, `services/go-nethttp`, `services/python-fastapi/app`, `services/elixir-phoenix/lib`, `services/ocaml-oxcaml/{lib,bin,test}`); the shared Rust inference compute is in `services/inference-server/src`; the Rust load generator is in `loadgen/rust`. Current tests live beside each service (`services/go-nethttp/internal/**`, `services/typescript-bun/tests`, `services/elixir-phoenix/test`, `services/ocaml-oxcaml/test`); add Rust tests near crate code and Python tests under `services/python-fastapi/tests`.
 
 ## Build, Test, and Development Commands
 
@@ -39,4 +39,4 @@ Before claiming work is complete, inspect the diff and run the narrowest relevan
 
 ## Commit & Pull Request Guidelines
 
-This repository has no existing commits, so no local convention is established. Use short imperative subjects such as `Add FastAPI latency metrics` and keep unrelated changes separate. PRs should describe the benchmark path affected, list validation commands run, note version or lockfile changes, and include representative results when benchmark behavior changes.
+Use short imperative subjects such as `Add FastAPI latency metrics` and keep unrelated changes separate. PRs should describe the benchmark path affected, list validation commands run, note version or lockfile changes, and include representative results when benchmark behavior changes.

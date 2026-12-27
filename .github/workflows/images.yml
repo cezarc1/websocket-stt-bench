@@ -24,6 +24,7 @@ on:
       - "services/cpp23-uwebsockets/**"
       - "services/ocaml-oxcaml/**"
       - "services/ocaml-oxcaml-epoll/**"
+      - "services/ocaml-epoll/**"
       - "services/ocaml-websocket-async/**"
       - "versions.lock.toml"
   push:
@@ -51,6 +52,7 @@ on:
       - "services/cpp23-uwebsockets/**"
       - "services/ocaml-oxcaml/**"
       - "services/ocaml-oxcaml-epoll/**"
+      - "services/ocaml-epoll/**"
       - "services/ocaml-websocket-async/**"
       - "versions.lock.toml"
   workflow_dispatch:
@@ -75,6 +77,7 @@ on:
           - cpp23-uwebsockets
           - ocaml-oxcaml
           - ocaml-oxcaml-epoll
+          - ocaml-epoll
           - ocaml-websocket-async
           - loadgen
 
@@ -162,6 +165,11 @@ jobs:
               DEBIAN_RUNTIME_IMAGE=debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
               OXCAML_SWITCH=5.2.0+ox
               OXCAML_REPO_COMMIT=afddc8337950dbc02863fe30ae58735a1cf2719f
+          - image: ocaml-epoll
+            dockerfile: docker/ocaml-epoll.Dockerfile
+            build_args: |
+              OPAM_BASE_IMAGE=ocaml/opam:debian-12-ocaml-5.4@sha256:32b5cf76c63c12391c01c177a03a3ea8dbc1b53272e64da36e8493d7a09d7530
+              DEBIAN_RUNTIME_IMAGE=debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
           - image: ocaml-websocket-async
             dockerfile: docker/ocaml-websocket-async.Dockerfile
             build_args: |

@@ -1,7 +1,4 @@
-from __future__ import annotations
-
 import asyncio
-import os
 import threading
 import weakref
 from typing import Annotated
@@ -9,7 +6,7 @@ from typing import Annotated
 import aiohttp
 from fastapi import Depends
 
-from app.config import DEFAULT_INFERENCE_URL
+from app.config import get_settings
 
 _clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = (
     weakref.WeakKeyDictionary()
@@ -18,17 +15,17 @@ _clients_lock = threading.Lock()
 
 
 def _new_inference_client() -> aiohttp.ClientSession:
-    timeout = aiohttp.ClientTimeout(
-        total=None,
-        connect=1.0,
-        sock_connect=1.0,
-        sock_read=2.0,
-    )
-    connector = aiohttp.TCPConnector(limit=1024, limit_per_host=1024, keepalive_timeout=60.0)
+    # Absolute URL per request (no base_url join); headers fixed per process; one 2 s
+    # total deadline instead of a sock_read timer re-armed on every chunk.
     return aiohttp.ClientSession(
-        base_url=os.getenv("INFERENCE_URL", DEFAULT_INFERENCE_URL).rstrip("/"),
-        connector=connector,
-        timeout=timeout,
+        connector=aiohttp.TCPConnector(limit=1024, limit_per_host=1024, keepalive_timeout=60.0),
+        timeout=aiohttp.ClientTimeout(total=2.0, connect=1.0, sock_connect=1.0),
+        headers={
+            "x-cpu-passes": str(get_settings().cpu_passes),
+            "Accept-Encoding": "identity",
+        },
+        cookie_jar=aiohttp.DummyCookieJar(),
+        auto_decompress=False,
     )
 
 

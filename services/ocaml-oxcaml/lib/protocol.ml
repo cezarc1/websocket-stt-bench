@@ -2,10 +2,6 @@ open! Core
 
 let frame_bytes = 640
 
-(* [stage]/[kind] are the wire-shared error vocabulary (see [loadgen/rust/src/protocol.rs]
-   ErrorStage / ErrorKind). They are sum types internally so the gateway can never emit a
-   typo'd category, and are flattened to the exact wire strings only here at the protocol
-   boundary. *)
 module Error_stage = struct
   type t =
     | Inference_request
@@ -58,7 +54,6 @@ module Infer_response = struct
     ; audio_bytes : int
     }
 
-  (* Fields the inference server returns. Anything else -> error. *)
   let known_keys =
     String.Set.of_list
       [ "rms"; "zero_crossings"; "checksum"; "samples"; "transcript"; "audio_bytes" ]
@@ -133,10 +128,6 @@ module Partial = struct
     ; inflight_model_jobs : int
     }
 
-  (* Kept for the exact-field-set unit test; the runtime hot path uses {!to_string} below,
-     which writes directly into a [Buffer] and skips the 14-node Yojson tree + generic
-     serializer. At the measured CPU-bound ceiling this is ~2k partials/s on the single
-     Async domain, so the per-partial allocation matters. *)
   let to_yojson (t : t) : Yojson.Safe.t =
     `Assoc
       [ "type", `String t.type_
@@ -156,9 +147,6 @@ module Partial = struct
       ]
   ;;
 
-  (* JSON string escaping for the transcript. The inference stub's vocabulary is plain
-     ASCII words, but escape defensively so a future transcript can't produce invalid
-     JSON. *)
   let add_json_string buf s =
     Buffer.add_char buf '"';
     String.iter s ~f:(fun c ->
@@ -174,8 +162,6 @@ module Partial = struct
     Buffer.add_char buf '"'
   ;;
 
-  (* [%.17g] round-trips an IEEE double losslessly and is a valid JSON number;
-     rms/flush_lateness_ms are always finite here. *)
   let add_float buf f = Buffer.add_string buf (sprintf "%.17g" f)
   let add_int buf i = Buffer.add_string buf (Int.to_string i)
 

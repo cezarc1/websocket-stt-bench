@@ -65,6 +65,8 @@ analysis-test: analysis-sync
 harness-test:
     python3 -B scripts/bench/test_eval_slo.py
     cd scripts/bench/homelab && python3 -B -m doctest sweep.py && echo "sweep doctests: ok"
+    cd scripts/bench/homelab && python3 -B -m doctest cluster_attempt.py bisect_v2.py && echo "harness-v2 cluster doctests: ok"
+    python3 -B scripts/bench/homelab/test_cluster_v2.py
 
 analysis-check: analysis-sync analysis-test harness-test
     cd analysis && ../.tools/bin/uv run ruff format --check .
@@ -232,6 +234,14 @@ oxcaml-epoll-check:
     platform="${OXCAMLEPOLL_PLATFORM:-$default_platform}"; \
     docker buildx build --platform "$platform" -f docker/ocaml-oxcaml-epoll.Dockerfile .
 
+# Stock-OCaml build of the same epoll source (docker/ocaml-epoll.Dockerfile).
+# Like oxcaml-epoll-test, the unit tests run in the image build stage.
+ocaml-epoll-test:
+    arch="$(uname -m)"; \
+    case "$arch" in arm64|aarch64) default_platform=linux/arm64 ;; x86_64|amd64) default_platform=linux/amd64 ;; *) default_platform=linux/amd64 ;; esac; \
+    platform="${OCAMLEPOLL_PLATFORM:-$default_platform}"; \
+    docker buildx build --platform "$platform" -f docker/ocaml-epoll.Dockerfile --target build .
+
 oxcaml-epoll-conformance:
     cleanup() { docker compose --profile single --profile loadgen down >/dev/null 2>&1 || true; }; \
     trap cleanup EXIT; \
@@ -339,6 +349,7 @@ conformance: compose-build
       cpp23-uwebsockets-single \
       ocaml-oxcaml-single \
       ocaml-oxcaml-epoll-single \
+      ocaml-epoll-single \
       ocaml-websocket-async-single; \
     docker compose --profile loadgen run --rm --no-deps \
       --entrypoint /usr/local/bin/stt-conformance \
@@ -355,6 +366,7 @@ conformance: compose-build
       --service cpp23-uwebsockets-single=ws://cpp23-uwebsockets-single:1500/ws/stt \
       --service ocaml-oxcaml-single=ws://ocaml-oxcaml-single:9000/ws/stt \
       --service ocaml-oxcaml-epoll-single=ws://ocaml-oxcaml-epoll-single:9200/ws/stt \
+      --service ocaml-epoll-single=ws://ocaml-epoll-single:9300/ws/stt \
       --service ocaml-websocket-async-single=ws://ocaml-websocket-async-single:9100/ws/stt
 
 compose-single:
@@ -362,3 +374,9 @@ compose-single:
 
 compose-multi:
     docker compose --profile multi up --build
+
+# Run every reference-gateway mutant under the legacy and the v2 evaluator
+# on localhost and tabulate the verdicts (needs target/release/stt-refgw).
+cheat-matrix *ARGS:
+    cargo build --release --locked -p stt-loadgen -p stt-inference-server
+    python3 scripts/bench/cheat_matrix.py {{ARGS}}

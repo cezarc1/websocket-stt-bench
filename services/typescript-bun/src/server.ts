@@ -2,13 +2,7 @@ import { type AppConfig, loadConfig } from "./config.ts";
 import { createInferenceRunner, type InferenceRunner } from "./inference.ts";
 import { SttSession } from "./session.ts";
 
-// Frames are 640 B PCM and start is a tiny JSON; the cap only has to be large
-// enough that oversized binary frames reach session.ts's own size check and
-// close 1003 per the shared contract. Bun (uWebSockets) does not hand frames
-// above maxPayloadLength to the handler: it drops the connection itself
-// (observed client-side as 1006, not 1003). So frames up to this cap,
-// which covers the conformance harness's 8193 and 65536 byte cases, get 1003;
-// anything larger cannot be mapped to 1003 by this gateway.
+// Frames above this are dropped by uWebSockets (client sees 1006, not 1003); smaller oversized ones reach session.ts and close 1003.
 export const MAX_PAYLOAD_BYTES = 128 * 1024;
 
 interface WebSocketData {
@@ -18,7 +12,11 @@ interface WebSocketData {
 }
 
 export function startServer(config: AppConfig = loadConfig()): Bun.Server<WebSocketData> {
-  const inference = createInferenceRunner(config.inferenceUrl, config.inferenceTimeoutMs);
+  const inference = createInferenceRunner(
+    config.inferenceUrl,
+    config.inferenceTimeoutMs,
+    config.inferenceHttpClients,
+  );
 
   const server = Bun.serve<WebSocketData>({
     port: config.port,
@@ -55,9 +53,10 @@ export function startServer(config: AppConfig = loadConfig()): Bun.Server<WebSoc
   });
 
   console.info(
-    "runtime_versions runtime=typescript-bun bun=%s valibot=1.4.2 inference_url=%s flush_interval_ms=%d",
+    "runtime_versions runtime=typescript-bun bun=%s valibot=1.4.2 inference_url=%s inference_http_clients=%d flush_interval_ms=%d",
     Bun.version,
     config.inferenceUrl,
+    config.inferenceHttpClients,
     config.flushIntervalMs,
   );
   console.info("listening addr=0.0.0.0:%d", config.port);

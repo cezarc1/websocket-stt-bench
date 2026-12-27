@@ -3,58 +3,47 @@ defmodule SttGateway.Application do
 
   use Application
 
-  @finch_name SttGateway.Finch
-  # One HTTP/2 connection = one Finch pool process. When the run queue is full,
-  # fair scheduling starves each pool process, so its replies sit unread until
-  # request timeouts fire together; keep sessions per connection small (~2-5).
-  @default_finch_pool_count 512
-
-  def finch_name, do: @finch_name
-
   @impl true
   def start(_type, _args) do
-    inference_url =
-      System.get_env("INFERENCE_URL") || "http://inference-server:9000"
+    settings = SttGateway.Config.load!()
 
-    Application.put_env(:stt_gateway, :inference_url, String.trim_trailing(inference_url, "/"))
+    SttGateway.RuntimeVersions.assert!(settings.inference_url, settings.finch_pool_count)
 
-    finch_pool_count = positive_integer_env("FINCH_POOL_COUNT", @default_finch_pool_count)
+    # Sessions are spread over several Finch instances so a pool lookup scans a few
+    # pools, not all of them; one pool is one HTTP/2 connection.
+    names = Tuple.to_list(settings.finch_names)
+    per_instance = ceil(settings.finch_pool_count / length(names))
 
-    SttGateway.RuntimeVersions.assert!(inference_url, finch_pool_count)
+    finches =
+      for name <- names do
+        Supervisor.child_spec(
+          {Finch,
+           name: name,
+           pools: %{
+             default: [
+               protocols: [:http2],
+               size: 1,
+               count: per_instance,
+               conn_opts: [transport_opts: [timeout: 1_000]]
+             ]
+           }},
+          id: name
+        )
+      end
 
-    children = [
-      {Finch,
-       name: @finch_name,
-       pools: %{
-         default: [
-           protocols: [:http2],
-           size: 1,
-           count: finch_pool_count,
-           conn_opts: [transport_opts: [timeout: 1_000]]
-         ]
-       }},
-      SttGatewayWeb.Endpoint
-    ]
+    opts = [strategy: :one_for_one, name: SttGateway.Supervisor]
 
-    Supervisor.start_link(children, strategy: :one_for_one, name: SttGateway.Supervisor)
+    # Handlers are all attached by now; persisting moves the per-event lookup off ETS.
+    with {:ok, _pid} = started <-
+           Supervisor.start_link(Enum.concat(finches, [SttGatewayWeb.Endpoint]), opts) do
+      :telemetry.persist()
+      started
+    end
   end
 
   @impl true
   def config_change(changed, _new, removed) do
     SttGatewayWeb.Endpoint.config_change(changed, removed)
     :ok
-  end
-
-  defp positive_integer_env(name, default) do
-    case System.get_env(name) do
-      nil ->
-        default
-
-      value ->
-        case Integer.parse(value) do
-          {parsed, ""} when parsed > 0 -> parsed
-          _ -> default
-        end
-    end
   end
 end

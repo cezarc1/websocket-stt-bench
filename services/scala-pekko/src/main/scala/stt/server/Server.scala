@@ -16,9 +16,6 @@ import stt.session.CloseIntent
 
 object Server:
 
-  /** `settings` must be the same `ServerSettings` the listener is bound with: `SttWebSocket` builds the WebSocket stack
-    * itself and cannot read the connection's settings, so this is how they are kept identical.
-    */
   def routes(config: Config, inference: InferenceClient, settings: ServerSettings)(using
       system: ActorSystem[?]
   ): Route =

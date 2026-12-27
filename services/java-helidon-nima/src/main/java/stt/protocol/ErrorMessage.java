@@ -4,10 +4,6 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import org.jspecify.annotations.Nullable;
 
-/**
- * {@code error} message emitted whenever the gateway fails to produce a partial for a batch
- * (inference timeout, HTTP 5xx, parse failure, etc.). Field order mirrors the Rust / Go gateways.
- */
 @JsonPropertyOrder({
     "type",
     "stage",
@@ -43,4 +39,39 @@ public record ErrorMessage(
         @JsonProperty("gateway_buffer_frames") int gatewayBufferFrames,
         @JsonProperty("inference_status") @Nullable Integer inferenceStatus,
         boolean retryable)
-        implements OutboundMessage {}
+        implements OutboundMessage {
+
+    public static ErrorMessage of(
+            ErrorStage stage,
+            ErrorKind kind,
+            String message,
+            long oldestSeq,
+            long newestSeq,
+            int frames,
+            long audioBytes,
+            double oldestAgeMs,
+            double newestAgeMs,
+            double flushLatenessMs,
+            double inferenceElapsedMs,
+            int gatewayBufferFrames,
+            @Nullable Integer inferenceStatus,
+            boolean retryable) {
+        return new ErrorMessage(
+                Protocol.ERROR_TYPE,
+                stage,
+                kind,
+                message,
+                oldestSeq,
+                newestSeq,
+                frames,
+                audioBytes,
+                oldestAgeMs,
+                newestAgeMs,
+                flushLatenessMs,
+                inferenceElapsedMs,
+                1,
+                gatewayBufferFrames,
+                inferenceStatus,
+                retryable);
+    }
+}

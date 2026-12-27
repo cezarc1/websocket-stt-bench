@@ -10,6 +10,8 @@ namespace stt {
 
 namespace {
 
+constexpr std::size_t RESERVED_BODY_BYTES = 64 * FRAME_BYTES;
+
 double elapsed_ms(std::chrono::steady_clock::time_point now,
                   std::chrono::steady_clock::time_point earlier) {
     using namespace std::chrono;
@@ -25,9 +27,7 @@ Session::Session(const Config& config, InferenceClient& inference,
       inference_(inference),
       sink_(std::move(sink)),
       scheduler_(std::move(scheduler)) {
-    // Pre-size to the typical batch (50 frames at 20 ms cadence + headroom).
-    // Without this, the first 50 push_backs each trigger a vector realloc.
-    buffer_.reserve(64);
+    body_.reserve(RESERVED_BODY_BYTES);
 }
 
 void Session::fail_protocol(int code, std::string_view reason) {
@@ -63,11 +63,15 @@ void Session::on_binary(std::span<const std::byte> payload) {
         fail_protocol(CLOSE_UNSUPPORTED_DATA, REASON_BAD_FRAME_SIZE);
         return;
     }
-    // Unbounded, like the reference gateways: every frame the client sends is
-    // owed in some partial or error frame. Growth is bounded in practice by the
-    // one-in-flight guard plus the inference timeout (the in-flight request
-    // completes or fails within `inference_timeout`, then the backlog drains).
-    buffer_.emplace_back(++seq_, payload.first<FRAME_BYTES>(), std::chrono::steady_clock::now());
+    // Unbounded: every frame is owed in a partial or error frame; the one-in-flight guard and
+    // inference timeout bound growth.
+    const auto now = std::chrono::steady_clock::now();
+    if (body_.empty()) {
+        oldest_at_ = now;
+    }
+    newest_at_ = now;
+    ++seq_;
+    body_.append_range(payload);
 }
 
 void Session::on_flush_tick(std::chrono::steady_clock::time_point now) {
@@ -80,35 +84,27 @@ void Session::on_flush_tick(std::chrono::steady_clock::time_point now) {
         *expected_next_flush_ += config_.flush_interval;
     }
 
-    if (inflight_ || buffer_.empty()) {
+    if (inflight_ || body_.empty()) {
         return;
     }
     inflight_ = true;
 
-    // Build the body in the scratch vector. Its capacity comes back with each
-    // completion, so it converges at ~50 frames of PCM (~32 KiB) and stays out
-    // of the allocator. Frames are appended in seq (arrival) order.
-    body_scratch_.clear();
-    body_scratch_.reserve(buffer_.size() * FRAME_BYTES);
-    for (const auto& frame : buffer_) {
-        body_scratch_.append_range(frame.payload);
-    }
-
-    const auto& oldest = buffer_.front();
-    const auto& newest = buffer_.back();
+    const std::uint64_t frames = body_.size() / FRAME_BYTES;
     const BatchContext ctx{
-        .oldest_seq = oldest.seq,
-        .newest_seq = newest.seq,
-        .frames = buffer_.size(),
-        .body_bytes = body_scratch_.size(),
+        .oldest_seq = seq_ - frames + 1,
+        .newest_seq = seq_,
+        .frames = frames,
+        .body_bytes = body_.size(),
         .flush_lateness_ms = lateness,
         .started_at = now,
-        .oldest_received_at = oldest.received_at,
-        .newest_received_at = newest.received_at,
+        .oldest_received_at = oldest_at_,
+        .newest_received_at = newest_at_,
     };
 
-    auto body = std::move(body_scratch_);
-    buffer_.clear();
+    // curl owns `body` until the callback hands it back as spare_; new frames go to the other.
+    auto body = std::exchange(body_, std::move(spare_));
+    body_.clear();
+    body_.reserve(RESERVED_BODY_BYTES);
 
     submit_inference(ctx, std::move(body));
 }
@@ -116,15 +112,12 @@ void Session::on_flush_tick(std::chrono::steady_clock::time_point now) {
 void Session::submit_inference(const BatchContext& ctx, std::vector<std::byte> body) {
     inference_.infer_async(
         std::move(body), config_.cpu_passes,
-        // `sched` is a shared_ptr copy so the post path survives Session
-        // destruction between submission and completion.
+        // shared_ptr copy so the post path outlives the Session.
         [weak = weak_from_this(), ctx, sched = scheduler_](InferenceResult result,
                                                            std::vector<std::byte> body) {
             sched->post([weak, ctx, result = std::move(result), body = std::move(body)]() mutable {
                 if (auto self = weak.lock()) {
-                    // Only one request is in flight per session, so the
-                    // scratch is empty here; take the buffer back for reuse.
-                    self->body_scratch_ = std::move(body);
+                    self->spare_ = std::move(body);
                     if (result) {
                         self->on_inference_succeeded(*result, ctx);
                     } else {
@@ -176,7 +169,7 @@ void Session::on_inference_failed(InferenceFailure err, const BatchContext& ctx)
         .flush_lateness_ms = ctx.flush_lateness_ms,
         .inference_elapsed_ms = elapsed_ms(now, ctx.started_at),
         .inflight_gateway_batches = 1,
-        .gateway_buffer_frames = buffer_.size(),
+        .gateway_buffer_frames = buffer_size(),
         .inference_status = err.status,
         .retryable = err.retryable,
     };

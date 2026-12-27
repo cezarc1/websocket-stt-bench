@@ -55,11 +55,7 @@ func NewH2CClientPool(baseURL string, timeout time.Duration, clients int) *Clien
 	pool := make([]*http.Client, 0, clients)
 	for range clients {
 		pool = append(pool, &http.Client{
-			// Deprecated in x/net v0.60.0; kept so the gateway still uses the same h2c
-			// client type (its internals did change with the x/net bump). Migrating to
-			// http.Transport{Protocols: UnencryptedHTTP2} would need a re-measure.
-			// NOTE: under go1.27+ x/net swaps this for a net/http wrapper unless built
-			// with -tags http2legacy, so a toolchain bump changes the measured path.
+			// Deprecated h2c transport, kept deliberately: migrating changes the measured path.
 			Transport: &http2.Transport{ //nolint:staticcheck // SA1019, see above
 				AllowHTTP: true,
 				DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
@@ -140,43 +136,33 @@ func ClassifyParse(err error) Details {
 }
 
 func ClassifyRequest(err error) Details {
+	kind := protocol.KindConnectionReset
+	if isTimeout(err) {
+		kind = protocol.KindTimeout
+	}
+	return Details{
+		Stage:     protocol.StageInferenceRequest,
+		Kind:      kind,
+		Message:   err.Error(),
+		Retryable: true,
+	}
+}
+
+func isTimeout(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return Details{
-			Stage:     protocol.StageInferenceRequest,
-			Kind:      protocol.KindTimeout,
-			Message:   err.Error(),
-			Retryable: true,
-		}
+		return true
 	}
 
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return Details{
-			Stage:     protocol.StageInferenceRequest,
-			Kind:      protocol.KindTimeout,
-			Message:   err.Error(),
-			Retryable: true,
-		}
+		return true
 	}
 
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		if errors.Is(urlErr.Err, context.DeadlineExceeded) || errors.Is(urlErr.Err, context.Canceled) {
-			return Details{
-				Stage:     protocol.StageInferenceRequest,
-				Kind:      protocol.KindTimeout,
-				Message:   err.Error(),
-				Retryable: true,
-			}
-		}
+		return errors.Is(urlErr.Err, context.DeadlineExceeded) || errors.Is(urlErr.Err, context.Canceled)
 	}
-
-	return Details{
-		Stage:     protocol.StageInferenceRequest,
-		Kind:      protocol.KindConnectionReset,
-		Message:   err.Error(),
-		Retryable: true,
-	}
+	return false
 }
 
 func AsDetails(err error) Details {

@@ -1,7 +1,5 @@
-(** Run one upgraded WebSocket connection.
-
-    The first client frame must be a canonical start message; subsequent binary frames
-    must be exactly [Protocol.frame_bytes]. *)
+(* The first frame must be a start message (else close 1002); binary frames must be 640
+   bytes (else close 1003). *)
 
 val run
   :  config:Config.t

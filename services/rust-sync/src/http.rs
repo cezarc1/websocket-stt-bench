@@ -1,9 +1,4 @@
 //! Non-blocking HTTP/1.1 upgrade handshake for an incoming connection.
-//!
-//! Bytes may arrive across several epoll readable events, so the request
-//! head accumulates in a per-connection buffer until the blank-line
-//! terminator. A WebSocket client must wait for the 101 before sending
-//! frames, so reading the head in bulk can't swallow frame bytes.
 
 use std::io::{self, Read, Write};
 
@@ -13,17 +8,11 @@ use tungstenite::handshake::derive_accept_key;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 pub enum Route {
-    /// Head complete, valid `GET /ws/stt` upgrade; the 101 was written and
-    /// the socket is ready for `WebSocket::from_raw_socket`.
     WebSocket,
-    /// Head complete but not an upgrade (`/health` 200, 404, …); a
-    /// response was written and the caller should drop the connection.
     Handled,
-    /// Head not yet fully received; call again on the next readable event.
     NeedMore,
 }
 
-/// Drain the socket into `buf`, and once the head is complete route it.
 pub fn feed(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<Route> {
     let mut chunk = [0u8; 1024];
     loop {
@@ -104,6 +93,6 @@ fn header<'a>(lines: &'a std::str::Split<'a, &str>, name: &str) -> Option<&'a st
     })
 }
 
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }

@@ -1,16 +1,3 @@
-(** Minimal RFC 6455 server-side WebSocket framing.
-
-    Replaces the [websocket-async] dependency (which transitively pulled in [digestif],
-    which doesn't compile on the OxCaml 5.2.0+ox switch invariant). Implements only what
-    the STT protocol uses: text payloads for the start handshake and partial messages,
-    binary payloads for 640-byte PCM frames, ping/pong, and close.
-
-    {!read} enforces RFC 6455 §5.1: an unmasked client frame yields [`Error] (the server
-    layer turns that into a 1002 close). Non-zero RSV bits, a 64-bit length with the MSB
-    set, and frames larger than 1 GiB also yield [`Error]. This layer is per-frame:
-    reassembly of fragmented messages ([fin = false] + [Continuation]) is done by
-    {!Websocket_connection}. *)
-
 type opcode =
   | Continuation
   | Text
@@ -26,19 +13,42 @@ type t =
   ; payload : string
   }
 
-(** Read one frame from a transport. Returns [`Eof] when the peer closes the underlying
-    TCP connection. *)
-val read : Async.Reader.t -> [ `Eof | `Ok of t | `Error of string ] Async.Deferred.t
+type header =
+  { mutable fin : bool
+  ; mutable opcode : int
+  ; mutable header_len : int
+  ; mutable payload_len : int
+  }
 
-(** Write one server-side frame (no masking — server frames per RFC 6455 must be
-    unmasked). *)
+val create_header : unit -> header
+val opcode_of_int : int -> opcode
+
+val unmask_into
+  :  Core.Bigstring.t
+  -> pos:int
+  -> len:int
+  -> mask_pos:int
+  -> Bytes.t
+  -> dst_pos:int
+  -> unit
+
+val unmask_to_string : Core.Bigstring.t -> pos:int -> len:int -> mask_pos:int -> string
+val pause_reading : int
+
+val handle_chunk
+  :  header
+  -> on_frame:(Core.Bigstring.t -> pos:int -> int)
+  -> reject_early:(unit -> int)
+  -> wait:(unit -> unit Async.Deferred.t)
+  -> Core.Bigstring.t
+  -> pos:int
+  -> len:int
+  -> int Async.Reader.handle_chunk_result Async.Deferred.t
+
+val write_frame : Async.Writer.t -> t -> unit
 val write : Async.Writer.t -> t -> unit Async.Deferred.t
-
 val text : string -> t
 val binary : string -> t
 val close : ?code:int -> unit -> t
 val pong : string -> t
-
-(** [true] iff a received Close payload is well-formed (empty, or a valid 2-byte status
-    code optionally followed by a reason). *)
 val valid_close_payload : string -> bool

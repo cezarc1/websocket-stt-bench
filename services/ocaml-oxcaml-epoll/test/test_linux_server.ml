@@ -1,13 +1,20 @@
 module Epoll = Stt_ocaml_oxcaml_epoll_linux.Epoll
 module Config = Stt_ocaml_oxcaml_epoll_linux.Config
 module Server = Stt_ocaml_oxcaml_epoll_linux.Server
+module Types = Stt_ocaml_oxcaml_epoll_linux.Types
+module Conn_io = Stt_ocaml_oxcaml_epoll_linux.Conn_io
+module Frames = Stt_ocaml_oxcaml_epoll_linux.Frames
+module Http_slot = Stt_ocaml_oxcaml_epoll_linux.Http_slot
+module Infer_pool = Stt_ocaml_oxcaml_epoll_linux.Infer_pool
+module Timers = Stt_ocaml_oxcaml_epoll_linux.Timers
+module Dynbuf = Stt_ocaml_oxcaml_epoll.Dynbuf
 module Int_stack = Stt_ocaml_oxcaml_epoll.Int_stack
 module Ws = Stt_ocaml_oxcaml_epoll.Ws
 
-let config clients : Config.t =
+let config ?(inference_port = 1) clients : Config.t =
   { port = 0
   ; inference_host = "127.0.0.1"
-  ; inference_port = 1
+  ; inference_port
   ; inference_http_clients = clients
   ; cpu_passes = 4
   ; model_delay_ms = 75
@@ -21,23 +28,23 @@ let close_quiet fd =
   | Unix.Unix_error _ -> ()
 ;;
 
-let cleanup_server (s : Server.server) =
+let cleanup_server (s : Types.server) =
   close_quiet s.listener;
   Array.iter
-    (fun (slot : Server.slot) ->
+    (fun (slot : Types.slot) ->
       match slot.fd with
       | None -> ()
       | Some fd -> close_quiet fd)
     s.slots;
-  Hashtbl.iter (fun _ (c : Server.conn) -> close_quiet c.fd) s.conns
+  Hashtbl.iter (fun _ (c : Types.conn) -> close_quiet c.fd) s.conns
 ;;
 
-let with_server clients f =
-  let s = Server.create_server (config clients) in
+let with_server ?inference_port clients f =
+  let s = Server.create_server (config ?inference_port clients) in
   Fun.protect ~finally:(fun () -> cleanup_server s) (fun () -> f s)
 ;;
 
-let pop_free_slot (s : Server.server) =
+let pop_free_slot (s : Types.server) =
   match Int_stack.pop s.free_slots with
   | Some idx -> idx
   | None -> Alcotest.fail "expected free slot"
@@ -66,9 +73,9 @@ let write_all fd data =
 let create_closed_pending_conn s =
   let conn_peer, conn_fd = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   close_quiet conn_peer;
-  let conn = Server.create_conn s conn_fd in
+  let conn = Conn_io.create_conn s conn_fd in
   conn.closed <- true;
-  let pending : Server.pending =
+  let pending : Types.pending =
     { oldest_seq = 1
     ; newest_seq = 1
     ; oldest_ms = 0.0
@@ -93,7 +100,7 @@ let prepare_receiving_slot s idx response =
   let slot = s.slots.(idx) in
   slot.fd <- Some slot_fd;
   slot.owner <- Some conn.id;
-  slot.state <- Server.Slot_receiving;
+  slot.state <- Types.Slot_receiving;
   slot.retried <- true;
   conn, slot
 ;;
@@ -110,18 +117,22 @@ let test_signal_handlers_ignore_sigpipe () =
      | Sys.Signal_default | Sys.Signal_handle _ -> false)
 ;;
 
-let test_idle_slot_hup_event_is_ignored () =
+let test_idle_slot_event_closes_keepalive () =
   with_server 1 (fun s ->
     let slot = s.slots.(0) in
     let before = Int_stack.length s.free_slots in
-    Server.handle_event s ~token:(Server.slot_token slot.idx) ~events:Epoll.epollhup;
+    Server.handle_event s ~token:(Types.slot_token slot.idx) ~events:Epoll.epollhup;
+    let peer, fd = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    close_quiet peer;
+    slot.fd <- Some fd;
+    Server.handle_event s ~token:(Types.slot_token slot.idx) ~events:Epoll.epollhup;
     Alcotest.(check int) "free stack unchanged" before (Int_stack.length s.free_slots);
     Alcotest.(check bool)
       "slot stays idle"
       true
       (match slot.state with
-       | Server.Slot_idle -> true
-       | Server.Slot_connecting | Server.Slot_sending | Server.Slot_receiving -> false);
+       | Types.Slot_idle -> true
+       | Types.Slot_connecting | Types.Slot_sending | Types.Slot_receiving -> false);
     Alcotest.(check bool) "slot has no fd" true (Option.is_none slot.fd))
 ;;
 
@@ -130,9 +141,9 @@ let test_free_slot_is_idempotent_for_stale_events () =
     let idx = pop_free_slot s in
     let slot = s.slots.(idx) in
     slot.owner <- Some 123;
-    slot.state <- Server.Slot_receiving;
-    Server.free_slot s slot;
-    Server.free_slot s slot;
+    slot.state <- Types.Slot_receiving;
+    Http_slot.free_slot s slot;
+    Http_slot.free_slot s slot;
     Alcotest.(check int)
       "free stack restored once"
       (Int_stack.capacity s.free_slots)
@@ -154,7 +165,7 @@ let test_readable_hup_drains_complete_inference_response () =
     let conn, slot = prepare_receiving_slot s idx response in
     Server.handle_event
       s
-      ~token:(Server.slot_token slot.idx)
+      ~token:(Types.slot_token slot.idx)
       ~events:(Epoll.epollin lor Epoll.epollhup);
     let output = Bytes.sub_string conn.output.out 0 conn.output.out_len in
     Alcotest.(check bool)
@@ -178,7 +189,7 @@ let test_missing_content_length_response_closes_slot_and_errors () =
     let conn, slot = prepare_receiving_slot s idx response in
     Server.handle_event
       s
-      ~token:(Server.slot_token slot.idx)
+      ~token:(Types.slot_token slot.idx)
       ~events:(Epoll.epollin lor Epoll.epollhup);
     let output = Bytes.sub_string conn.output.out 0 conn.output.out_len in
     Alcotest.(check bool)
@@ -201,7 +212,7 @@ let test_http_4xx_response_is_non_retryable_and_closes_slot () =
     let idx = pop_free_slot s in
     let response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n" in
     let conn, slot = prepare_receiving_slot s idx response in
-    Server.handle_event s ~token:(Server.slot_token slot.idx) ~events:Epoll.epollin;
+    Server.handle_event s ~token:(Types.slot_token slot.idx) ~events:Epoll.epollin;
     let output = Bytes.sub_string conn.output.out 0 conn.output.out_len in
     Alcotest.(check bool)
       "4xx delivered as http_4xx"
@@ -247,30 +258,46 @@ let masked_frame byte0 payload =
 
 let pcm_frame seq = String.init 640 (fun i -> Char.chr (((seq * 31) + i) land 0xff))
 let start_frame = masked_frame 0x81 {|{"type":"start"}|}
+let peers : (int, Unix.file_descr * Buffer.t) Hashtbl.t = Hashtbl.create 8
 
-(* An open WebSocket connection registered with epoll, so enqueue paths can [mod_] it. *)
 let with_open_conn ?(started = true) s f =
   let peer, fd = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-  let c = Server.create_conn s fd in
-  c.state <- Server.Open;
+  Unix.set_nonblock peer;
+  let c = Conn_io.create_conn s fd in
+  c.state <- Types.Open;
   c.started <- started;
-  Hashtbl.add s.Server.conns c.id c;
-  Epoll.add s.epoll fd ~events:(Server.conn_events c) ~token:(Server.conn_token c.id);
+  Hashtbl.add s.Types.conns c.id c;
+  Hashtbl.replace peers c.id (peer, Buffer.create 256);
+  c.events <- Conn_io.conn_events c;
+  Epoll.add s.epoll fd ~events:c.events ~token:(Types.conn_token c.id);
   Fun.protect ~finally:(fun () -> close_quiet peer) (fun () -> f c)
 ;;
 
-let feed s (c : Server.conn) data =
-  Server.append_string c.input data;
-  Server.process_frames s c
+let drain fd =
+  let buf = Bytes.create 4096 in
+  let b = Buffer.create 256 in
+  let rec loop () =
+    match Unix.read fd buf 0 (Bytes.length buf) with
+    | 0 -> ()
+    | n ->
+      Buffer.add_subbytes b buf 0 n;
+      loop ()
+    | exception Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) -> ()
+  in
+  loop ();
+  Buffer.contents b
 ;;
 
-let output (c : Server.conn) =
-  Bytes.sub_string c.output.out c.output.out_pos (c.output.out_len - c.output.out_pos)
+let feed s (c : Types.conn) data =
+  Dynbuf.append_string c.input data;
+  Frames.process_frames s c
 ;;
 
-let reset_output (c : Server.conn) =
-  c.output.out_pos <- 0;
-  c.output.out_len <- 0
+let output (c : Types.conn) =
+  let peer, received = Hashtbl.find peers c.id in
+  Buffer.add_string received (drain peer);
+  Buffer.contents received
+  ^ Bytes.sub_string c.output.out c.output.out_pos (c.output.out_len - c.output.out_pos)
 ;;
 
 let test_invalid_binary_sizes_close_1003 () =
@@ -326,34 +353,184 @@ let test_fragmented_data_frames_close_1002 () =
       Alcotest.(check bool) "not started" false c.started))
 ;;
 
-let test_pool_exhausted_error_consumes_its_batch () =
+let attach_inference_peer (s : Types.server) =
+  let peer, fd = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  Unix.set_nonblock peer;
+  Unix.set_nonblock fd;
+  s.slots.(0).fd <- Some fd;
+  peer
+;;
+
+let respond s peer =
+  let body =
+    {|{"rms":1.5,"zero_crossings":2,"checksum":3,"samples":1280,"transcript":"now","audio_bytes":640}|}
+  in
+  let wait fd = ignore (Unix.select [ fd ] [] [] 1.0 : _ * _ * _) in
+  wait peer;
+  let request = drain peer in
+  write_all
+    peer
+    (Printf.sprintf
+       "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s"
+       (String.length body)
+       body);
+  Option.iter wait s.Types.slots.(0).fd;
+  Server.handle_event s ~token:(Types.slot_token 0) ~events:Epoll.epollin;
+  request
+;;
+
+let flush_all s conns = List.iter (fun c -> Timers.flush_conn s c (Types.now_ms ())) conns
+let frame seq = masked_frame 0x82 (pcm_frame seq)
+
+let test_pool_exhaustion_queues_in_order () =
   with_server 1 (fun s ->
-    ignore (pop_free_slot s : int);
-    with_open_conn s (fun c ->
-      feed s c (masked_frame 0x82 (pcm_frame 1) ^ masked_frame 0x82 (pcm_frame 2));
-      Server.flush_conn s c (Server.now_ms ());
-      let out = output c in
-      Alcotest.(check bool) "error frame" true (contains out {|"type":"error"|});
-      Alcotest.(check bool)
-        "error covers 1..=2"
-        true
-        (contains out {|"oldest_frame_seq":1,"newest_frame_seq":2,"frames":2|});
-      Alcotest.(check int) "batch drained" 0 c.batch_frames;
-      Alcotest.(check int) "pcm drained" 0 c.pcm.len;
-      reset_output c;
-      feed s c (masked_frame 0x82 (pcm_frame 3));
-      Server.flush_conn s c (Server.now_ms ());
-      Alcotest.(check bool)
-        "next range starts after the error's range"
-        true
-        (contains (output c) {|"oldest_frame_seq":3,"newest_frame_seq":3|})))
+    let peer = attach_inference_peer s in
+    with_open_conn s (fun c1 ->
+      with_open_conn s (fun c2 ->
+        with_open_conn s (fun c3 ->
+          with_open_conn s (fun c4 ->
+            List.iter (fun c -> feed s c (frame 1)) [ c1; c2; c3; c4 ];
+            flush_all s [ c1; c2; c3; c4 ];
+            Alcotest.(check int) "c1 holds the slot" 0 c1.slot;
+            Alcotest.(check (list bool))
+              "others queued"
+              [ true; true; true ]
+              (List.map (fun (c : Types.conn) -> c.queued) [ c2; c3; c4 ]);
+            Alcotest.(check string) "no error frame" "" (output c2);
+            feed s c2 (frame 2);
+            Conn_io.close_conn s c3;
+            ignore (respond s peer : string);
+            Alcotest.(check bool)
+              "c1 partial"
+              true
+              (contains (output c1) {|"type":"partial"|});
+            Timers.process_timers s;
+            Alcotest.(check int) "c2 served next" 0 c2.slot;
+            Alcotest.(check int) "c2 batch taken" 0 c2.pcm.len;
+            Alcotest.(check bool)
+              "c2 request carries both frames"
+              true
+              (contains (respond s peer) "Content-Length: 1280\r\n");
+            Alcotest.(check bool)
+              "c2 partial covers 1..=2"
+              true
+              (contains
+                 (output c2)
+                 {|"oldest_frame_seq":1,"newest_frame_seq":2,"frames":2|});
+            Timers.process_timers s;
+            Alcotest.(check int) "closed c3 skipped, c4 served" 0 c4.slot)))))
+;;
+
+let test_timeout_while_queued_consumes_batch () =
+  with_server 1 (fun s ->
+    let peer = attach_inference_peer s in
+    with_open_conn s (fun c1 ->
+      with_open_conn s (fun c2 ->
+        feed s c1 (frame 1);
+        feed s c2 (frame 1);
+        flush_all s [ c1; c2 ];
+        feed s c2 (frame 2);
+        let gen = (Option.get c2.pending).timeout_gen in
+        Timers.timeout_conn s c2 (Types.now_ms ()) gen;
+        let out = output c2 in
+        Alcotest.(check bool) "timeout error" true (contains out {|"kind":"timeout"|});
+        Alcotest.(check bool)
+          "error covers 1..=2"
+          true
+          (contains out {|"oldest_frame_seq":1,"newest_frame_seq":2,"frames":2|});
+        Alcotest.(check bool) "dequeued" false c2.queued;
+        Alcotest.(check int) "pcm drained" 0 c2.pcm.len;
+        ignore (respond s peer : string);
+        Timers.process_timers s;
+        Alcotest.(check int) "slot stays free" 1 (Int_stack.length s.free_slots);
+        Alcotest.(check int) "c2 not served" (-1) c2.slot)))
+;;
+
+let with_inference_listener f =
+  let listener = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Fun.protect
+    ~finally:(fun () -> close_quiet listener)
+    (fun () ->
+      Unix.bind listener (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+      Unix.listen listener 4;
+      match Unix.getsockname listener with
+      | Unix.ADDR_INET (_, port) -> f listener port
+      | Unix.ADDR_UNIX _ -> Alcotest.fail "expected inet listener")
+;;
+
+let test_dead_keepalive_retries_once () =
+  with_inference_listener (fun listener inference_port ->
+    with_server ~inference_port 1 (fun s ->
+      let peer = attach_inference_peer s in
+      Unix.shutdown peer Unix.SHUTDOWN_SEND;
+      with_open_conn s (fun c ->
+        feed s c (frame 1);
+        flush_all s [ c ];
+        let token = Types.slot_token 0 in
+        let all = Epoll.epollin lor Epoll.epollerr lor Epoll.epollhup in
+        Server.handle_event s ~token ~events:all;
+        Alcotest.(check bool) "reconnected once" true s.slots.(0).retried;
+        Alcotest.(check bool)
+          "no error yet"
+          false
+          (contains (output c) {|"type":"error"|});
+        let upstream, _ = Unix.accept listener in
+        Unix.set_nonblock upstream;
+        Fun.protect
+          ~finally:(fun () -> close_quiet upstream)
+          (fun () ->
+            Server.handle_event s ~token ~events:Epoll.epollout;
+            Server.handle_event s ~token ~events:Epoll.epollout;
+            ignore (respond s upstream : string);
+            Alcotest.(check bool)
+              "partial"
+              true
+              (contains (output c) {|"type":"partial"|});
+            Alcotest.(check bool)
+              "no error"
+              false
+              (contains (output c) {|"type":"error"|})))))
+;;
+
+let test_timeout_in_timer_pass_serves_waiter () =
+  with_inference_listener (fun _listener inference_port ->
+    with_server ~inference_port 1 (fun s ->
+      ignore (attach_inference_peer s : Unix.file_descr);
+      with_open_conn s (fun c1 ->
+        with_open_conn s (fun c2 ->
+          feed s c1 (frame 1);
+          feed s c2 (frame 1);
+          flush_all s [ c1; c2 ];
+          let p = Option.get c1.pending in
+          Types.schedule_timeout s c1 { p with started_ms = p.started_ms -. 3000.0 };
+          Timers.process_timers s;
+          Alcotest.(check bool)
+            "c1 timed out"
+            true
+            (contains (output c1) {|"kind":"timeout"|});
+          Alcotest.(check bool) "c2 dequeued" false c2.queued;
+          Alcotest.(check int) "c2 holds the slot" 0 c2.slot))))
+;;
+
+let test_free_slot_survives_failed_register () =
+  with_server 1 (fun s ->
+    let idx = pop_free_slot s in
+    let slot = s.slots.(idx) in
+    let path = Filename.temp_file "slot" ".fd" in
+    slot.fd <- Some (Unix.openfile path [ Unix.O_RDONLY ] 0);
+    Sys.remove path;
+    slot.owner <- Some 1;
+    slot.state <- Types.Slot_receiving;
+    Http_slot.free_slot s slot;
+    Alcotest.(check bool) "fd closed" true (Option.is_none slot.fd);
+    Alcotest.(check int) "slot freed" 1 (Int_stack.length s.free_slots))
 ;;
 
 let test_no_data_frames_after_close () =
   with_server 1 (fun s ->
     with_open_conn s (fun c ->
       feed s c (masked_frame 0x82 (pcm_frame 1));
-      let pending : Server.pending =
+      let pending : Types.pending =
         { oldest_seq = 1
         ; newest_seq = 1
         ; oldest_ms = 0.0
@@ -366,8 +543,8 @@ let test_no_data_frames_after_close () =
         }
       in
       c.pending <- Some pending;
-      Server.enqueue_close s c 1000;
-      Server.deliver_result
+      Conn_io.enqueue_close s c 1000;
+      Infer_pool.deliver_result
         s
         c.id
         (Ok
@@ -380,7 +557,7 @@ let test_no_data_frames_after_close () =
            });
       Alcotest.(check string) "only the close frame" (Ws.close ~code:1000 ()) (output c);
       let free = Int_stack.length s.free_slots in
-      Server.flush_conn s c (Server.now_ms ());
+      Timers.flush_conn s c (Types.now_ms ());
       Alcotest.(check int) "no inference submitted" free (Int_stack.length s.free_slots);
       Alcotest.(check string)
         "still only the close frame"
@@ -397,9 +574,9 @@ let () =
             `Quick
             test_signal_handlers_ignore_sigpipe
         ; Alcotest.test_case
-            "idle slot HUP event is ignored"
+            "idle slot event closes keep-alive"
             `Quick
-            test_idle_slot_hup_event_is_ignored
+            test_idle_slot_event_closes_keepalive
         ; Alcotest.test_case
             "free slot is idempotent for stale events"
             `Quick
@@ -429,9 +606,25 @@ let () =
             `Quick
             test_fragmented_data_frames_close_1002
         ; Alcotest.test_case
-            "pool exhausted error consumes its batch"
+            "pool exhaustion queues in order"
             `Quick
-            test_pool_exhausted_error_consumes_its_batch
+            test_pool_exhaustion_queues_in_order
+        ; Alcotest.test_case
+            "timeout while queued consumes batch"
+            `Quick
+            test_timeout_while_queued_consumes_batch
+        ; Alcotest.test_case
+            "dead keep-alive retries once"
+            `Quick
+            test_dead_keepalive_retries_once
+        ; Alcotest.test_case
+            "timeout in timer pass serves waiter"
+            `Quick
+            test_timeout_in_timer_pass_serves_waiter
+        ; Alcotest.test_case
+            "free slot survives failed register"
+            `Quick
+            test_free_slot_survives_failed_register
         ; Alcotest.test_case
             "no data frames after close"
             `Quick

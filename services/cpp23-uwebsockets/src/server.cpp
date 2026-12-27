@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <span>
@@ -19,6 +20,7 @@
 
 #include "config.hpp"
 #include "inference.hpp"
+#include "protocol.hpp"
 #include "session.hpp"
 
 namespace stt {
@@ -27,10 +29,8 @@ namespace {
 
 struct PerSocketData;
 
-// Adapts uWS::Loop to the Session's Scheduler interface. `loop_` is a raw
-// pointer into uWS-owned state; `alive_` lets `run_one_app` mark the
-// scheduler dead once `app.run()` returns, so any late cross-thread post
-// from libcurl no-ops instead of dereferencing a torn-down loop.
+// `alive_` marks the loop torn down so late cross-thread posts no-op. Posts are batched: only the
+// first post into an empty batch defers (one wakeup); the drain runs the batch in FIFO order.
 class UwsScheduler final : public Scheduler {
 public:
     explicit UwsScheduler(uWS::Loop* loop) noexcept : loop_(loop) {}
@@ -39,20 +39,37 @@ public:
         if (!alive_.load(std::memory_order_acquire)) {
             return;
         }
-        loop_->defer([task = std::move(task)]() mutable { task(); });
+        {
+            const std::scoped_lock lock(mutex_);
+            pending_.push_back(std::move(task));
+            if (pending_.size() > 1) {
+                return;
+            }
+        }
+        loop_->defer([this] { drain(); });
     }
 
     void mark_dead() noexcept { alive_.store(false, std::memory_order_release); }
 
 private:
+    void drain() {
+        {
+            const std::scoped_lock lock(mutex_);
+            running_.swap(pending_);
+        }
+        for (auto& task : running_) {
+            task();
+        }
+        running_.clear();
+    }
+
     uWS::Loop* loop_;
     std::atomic<bool> alive_{true};
+    std::mutex mutex_;
+    std::vector<std::function<void()>> pending_;
+    std::vector<std::function<void()>> running_;
 };
 
-// Shared min-heap of `(next_fire_time, weak_ptr<Session>)` keyed on time.
-// One per loop; a single `us_timer_t` reschedules itself to the next-due fire
-// time. Replaces the per-session `us_timer_t` design which consumed one kernel
-// fd per connection and capped at ~50k sessions per process.
 class FlushTimerWheel {
 public:
     FlushTimerWheel(uWS::Loop* loop, std::chrono::milliseconds flush_interval)
@@ -86,26 +103,24 @@ private:
     void tick() {
         const auto now = std::chrono::steady_clock::now();
         while (!queue_.empty() && queue_.begin()->first <= now) {
-            auto [when, weak] = std::move(queue_.extract(queue_.begin()).value());
+            auto node = queue_.extract(queue_.begin());
+            auto& [when, weak] = node.value();
             auto session = weak.lock();
             if (!session) {
-                continue;  // WS closed; drop the entry.
+                continue;
             }
             session->on_flush_tick(now);
-            // Catch up by interval steps if the loop drifted, rather than
-            // bunching fires.
-            auto next = when + flush_interval_;
-            while (next <= now) {
-                next += flush_interval_;
-            }
-            queue_.emplace(next, std::move(weak));
+            do {
+                when += flush_interval_;
+            } while (when <= now);
+            queue_.insert(std::move(node));
         }
         reschedule();
     }
 
     void reschedule() {
         if (queue_.empty()) {
-            us_timer_set(timer_, &tick_thunk, 0, 0);  // disarm
+            us_timer_set(timer_, &tick_thunk, 0, 0);
             return;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -124,8 +139,6 @@ private:
     std::multiset<Entry, ByTime> queue_;
 };
 
-// What the loop hands to each WS connection. Sink + session live here; the
-// timer wheel is per-loop and registers a weak_ptr to `session` on open.
 struct PerSocketData {
     std::shared_ptr<OutboundSink> sink;
     std::shared_ptr<Session> session;
@@ -150,8 +163,7 @@ public:
         ws_->end(code, reason);
     }
 
-    // Called from `behavior.close` before uWS frees the socket, so a later
-    // deferred `send`/`close_with` no-ops instead of touching a dead `ws_`.
+    // Called before uWS frees the socket so deferred send/close_with no-op.
     void mark_closed() noexcept override { closed_ = true; }
 
 private:
@@ -159,9 +171,6 @@ private:
     bool closed_ = false;
 };
 
-// Per-loop singletons the WS callbacks reach into. `scheduler` is shared so
-// Session can capture it into the inference callback's closure (see
-// `Session::submit_inference`).
 struct LoopState {
     const Config& config;
     InferenceClient& inference;
@@ -178,8 +187,6 @@ struct LoopState {
 std::chrono::steady_clock::time_point compute_first_fire(const Config& config) {
     auto delay = config.flush_interval;
     if (const auto jitter_ms = config.flush_phase_jitter.count(); jitter_ms > 0) {
-        // minstd_rand is 4 bytes of state vs mt19937_64's ~2.5 KiB — plenty
-        // good enough for one int per session.
         thread_local std::minstd_rand rng{std::random_device{}()};
         std::uniform_int_distribution<std::int64_t> dist(0, jitter_ms);
         delay += std::chrono::milliseconds(dist(rng));
@@ -225,26 +232,14 @@ void register_routes(uWS::App& app, LoopState& loop_state) {
 
     behavior.close = [&loop_state](auto* ws, int /*code*/, std::string_view /*reason*/) {
         auto* data = static_cast<PerSocketData*>(ws->getUserData());
-        // Neutralize the sink NOW, before uWS frees the socket: any
-        // in-flight deferred inference completion then no-ops instead of
-        // dereferencing the dangling `uWS::WebSocket*` (uWS auto-closes on
-        // backpressure / transport error without going through
-        // `close_with`, so the raw `ws_` would otherwise stay "open").
+        // Neutralize the sink before uWS frees the socket; uWS can auto-close without close_with.
         if (data->sink) {
             data->sink->mark_closed();
         }
-        // Defer the actual destruction off the current call stack. uWS can
-        // invoke `close` re-entrantly from inside `ws->end()` — itself
-        // called from a Session method — so destroying the Session here is
-        // a use-after-free of `this`. Move the owners into a deferred task
-        // so the stack unwinds first; uWS frees PerSocketData after this
-        // returns, so ownership must leave `data` now. The wheel's /
-        // inference callback's `weak_ptr<Session>` expire when the task
-        // runs and no-op via `weak.lock()`.
+        // Defer destruction: uWS can invoke close re-entrantly from ws->end() inside a Session
+        // method, so destroying the Session here is a use-after-free.
         loop_state.scheduler->post(
             [s = std::move(data->session), k = std::move(data->sink)]() mutable {
-                // Captured solely to destroy `s`/`k` here, after the stack
-                // unwinds. (void) silences -Wunused-lambda-capture.
                 (void)s;
                 (void)k;
             });
@@ -265,10 +260,7 @@ void run_one_app(const Config& config, InferenceClient& inference,
         }
     });
     app.run();
-    // `app.run()` only returns once the loop has decided to stop. Mark the
-    // scheduler dead before the loop is torn down so any in-flight libcurl
-    // callback observes a clean no-op instead of `defer(...)` against a
-    // freed loop.
+    // Mark the scheduler dead so late libcurl callbacks no-op against the torn-down loop.
     loop_state.scheduler->mark_dead();
 }
 

@@ -1,14 +1,3 @@
-"""Gateway protocol behavior against a real Starlette WebSocket (no server needed).
-
-The gateway gets a genuine ``starlette.websockets.WebSocket`` driven by fake ASGI
-receive/send callables, so every Starlette helper (receive_json, iter_bytes,
-close, ...) runs for real. Messages mimic Granian: a binary frame carries only
-"bytes", a text frame only "text" (the missing key is what made Starlette's
-receive_json/iter_bytes raise KeyError and drop the socket without a close code).
-"""
-
-from __future__ import annotations
-
 import asyncio
 import json
 from typing import Any, cast
@@ -42,16 +31,12 @@ def frame(seq: int) -> bytes:
 
 
 class FakeClient:
-    """ASGI peer: feeds ``inbox`` to a real WebSocket and records what it sends."""
-
     def __init__(self, *messages: Message) -> None:
         self.inbox: asyncio.Queue[Message] = asyncio.Queue()
         self.inbox.put_nowait({"type": "websocket.connect"})
         for message in messages:
             self.inbox.put_nowait(message)
         self.outbox: list[Message] = []
-        # Set when the handler raised, i.e. the ASGI server would drop the
-        # socket without a close frame (client sees 1006).
         self.error: BaseException | None = None
         scope = {"type": "websocket", "path": "/ws/stt", "headers": [], "query_string": b""}
         self.websocket = WebSocket(scope, self._receive, self._send)
@@ -85,7 +70,6 @@ def run_socket(*messages: Message) -> FakeClient:
 
 
 async def started_session(client: FakeClient, flush_interval_ms: int) -> SttSession:
-    """Accept + consume start (stt_socket does this in prod), then build a session."""
     await client.websocket.accept()
     await client.websocket.receive()
     return SttSession(
@@ -127,8 +111,6 @@ def test_text_after_start_closes_1002() -> None:
 
 def test_disconnect_returns_without_close() -> None:
     for client in (run_socket(DISCONNECT), run_socket(START, binary(frame(1)), DISCONNECT)):
-        # Starlette may surface the peer's close as WebSocketDisconnect; anything
-        # else escaping the handler is a bug.
         assert client.error is None or isinstance(client.error, WebSocketDisconnect)
         assert client.close_code is None
 
@@ -147,14 +129,9 @@ def fake_prediction(body: bytes) -> Prediction:
 def stream(
     monkeypatch: pytest.MonkeyPatch, inference_delay_s: float, fail_every: int = 0
 ) -> tuple[list[dict[str, Any]], list[bytes]]:
-    """Stream 60 frames at 5 ms into a session flushing every 20 ms, with an
-    inference call slower than the flush interval so flushes are skipped while
-    one is in flight (back-pressure). Returns emitted messages and the bodies
-    the gateway posted."""
     bodies: list[bytes] = []
 
-    async def fake_run_inference(_client: object, cpu_passes: int, body: bytes) -> Prediction:
-        assert cpu_passes == 4
+    async def fake_run_inference(_client: object, body: bytes) -> Prediction:
         bodies.append(body)
         await asyncio.sleep(inference_delay_s)
         if fail_every and len(bodies) % fail_every == 0:
@@ -176,7 +153,6 @@ def stream(
         for seq in range(1, 61):
             ws.inbox.put_nowait(binary(frame(seq)))
             await asyncio.sleep(0.005)
-        # Let every buffered frame flush before disconnecting.
         await asyncio.sleep(inference_delay_s * 4 + 0.2)
         ws.inbox.put_nowait(DISCONNECT)
         await asyncio.wait_for(task, 2)
@@ -186,8 +162,6 @@ def stream(
 
 
 def assert_tiles_all_frames(sent: list[dict[str, Any]], bodies: list[bytes]) -> None:
-    """Partials and error frames tile 1..=60 with no gap/overlap, and each
-    posted body is exactly its frames concatenated in seq order."""
     assert len(sent) == len(bodies)
     prev_newest = 0
     for message, body in zip(sent, bodies, strict=True):
@@ -205,7 +179,6 @@ def test_partials_cover_every_frame_in_order_under_backpressure(
 ) -> None:
     sent, bodies = stream(monkeypatch, inference_delay_s=0.05)
     assert all(m["type"] == "partial" for m in sent)
-    # Slower-than-flush inference forces multi-tick batches (one in flight).
     assert any(m["frames"] > 4 for m in sent)
     assert_tiles_all_frames(sent, bodies)
     for message in sent:
@@ -229,7 +202,7 @@ def test_one_inflight_inference_per_connection(monkeypatch: pytest.MonkeyPatch) 
     active = 0
     peak = 0
 
-    async def fake_run_inference(_client: object, _passes: int, body: bytes) -> Prediction:
+    async def fake_run_inference(_client: object, body: bytes) -> Prediction:
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
@@ -255,10 +228,6 @@ def test_one_inflight_inference_per_connection(monkeypatch: pytest.MonkeyPatch) 
 
 
 class GranianLikeClient(FakeClient):
-    """Records whether a transport op was cancelled mid-flight. Granian's
-    watcher.done() blocking-locks the transport (GIL held) once the handler
-    returns, so a cancelled-but-unreleased receive/send froze the worker."""
-
     def __init__(self, *messages: Message) -> None:
         super().__init__(*messages)
         self.cancelled_ops: list[str] = []
@@ -290,7 +259,7 @@ class GranianLikeClient(FakeClient):
 
 
 def instant_inference(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_run_inference(_client: object, _passes: int, body: bytes) -> Prediction:
+    async def fake_run_inference(_client: object, body: bytes) -> Prediction:
         return fake_prediction(body)
 
     monkeypatch.setattr(session_mod, "run_inference", fake_run_inference)
@@ -328,11 +297,9 @@ def test_send_failure_ends_session_without_cancelling_receive(
         ws.fail_send = True
         session = await started_session(ws, flush_interval_ms=5)
         task = asyncio.create_task(session.run())
-        # Writer hits the dead peer while receive() is parked on an empty inbox.
         await asyncio.wait_for(ws.send_failed.wait(), 1)
         await asyncio.sleep(0.05)
         assert not task.done(), "pending receive() was cancelled by the writer failure"
-        # The next completed receive ends the session; nothing raises out.
         ws.inbox.put_nowait(binary(frame(2)))
         await asyncio.wait_for(task, 1)
         return ws

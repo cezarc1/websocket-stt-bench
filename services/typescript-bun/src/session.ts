@@ -4,13 +4,14 @@ import {
   DEFAULT_FLUSH_PHASE_JITTER_MS,
   DEFAULT_INFERENCE_TIMEOUT_MS,
   DEFAULT_MODEL_DELAY_MS,
+  FRAME_MS,
   PARTIAL_CHANNEL_DEPTH,
   type SessionConfig,
   maxBufferedFrames,
 } from "./config.ts";
-import { InferenceError, type InferenceRunner } from "./inference.ts";
+import { inferenceFailure, type InferenceRunner } from "./inference.ts";
+import { BoundedOutbox } from "./outbox.ts";
 import {
-  CLOSE_INTERNAL_ERROR,
   CLOSE_PROTOCOL_ERROR,
   CLOSE_TRY_AGAIN_LATER,
   CLOSE_UNSUPPORTED_DATA,
@@ -18,15 +19,11 @@ import {
   REASON_BACKLOG_EXCEEDED,
   REASON_BAD_FRAME_SIZE,
   REASON_NEED_START,
-  REASON_SEND_DROPPED,
   REASON_TEXT_AFTER_START,
   buildErrorMessage,
   buildPartialMessage,
-  concatFrames,
-  errorMessage,
   parseStartMessage,
   toBytes,
-  type Frame,
 } from "./protocol.ts";
 
 export interface SocketLike {
@@ -58,14 +55,17 @@ export class SttSession {
   private readonly outbox: BoundedOutbox;
   private readonly timers: boolean;
   private readonly maxBufferedFrames: number;
-  private readonly buffer: Frame[] = [];
+  private readonly batchBytes: number;
+  private pcm: Uint8Array;
+  private buffered = 0;
+  private oldestReceivedAtMs = 0;
+  private newestReceivedAtMs = 0;
   private seq = 0;
   private started = false;
   private closed = false;
   private timer: TimerHandle | null = null;
   private nextDueMs = 0;
   private inflight: Promise<void> | null = null;
-  private inflightAbort: AbortController | null = null;
 
   public constructor(socket: SocketLike, options: SttSessionOptions) {
     this.socket = socket;
@@ -78,6 +78,8 @@ export class SttSession {
       inferenceTimeoutMs: options.inferenceTimeoutMs ?? DEFAULT_INFERENCE_TIMEOUT_MS,
     };
     this.maxBufferedFrames = maxBufferedFrames(this.config);
+    this.batchBytes = Math.ceil(this.config.flushIntervalMs / FRAME_MS) * FRAME_BYTES;
+    this.pcm = new Uint8Array(this.batchBytes);
     this.outbox = new BoundedOutbox(socket, PARTIAL_CHANNEL_DEPTH);
     this.timers = options.timers ?? true;
   }
@@ -109,15 +111,23 @@ export class SttSession {
       return;
     }
 
-    if (this.buffer.length >= this.maxBufferedFrames) {
+    if (this.buffered >= this.maxBufferedFrames) {
       this.closeWith(CLOSE_TRY_AGAIN_LATER, REASON_BACKLOG_EXCEEDED);
       return;
     }
+    const offset = this.buffered * FRAME_BYTES;
+    if (offset === this.pcm.byteLength) {
+      const grown = new Uint8Array(offset * 2);
+      grown.set(this.pcm);
+      this.pcm = grown;
+    }
+    this.pcm.set(bytes, offset);
     this.seq += 1;
-    // Kept without a copy: Bun hands every message its own fresh buffer
-    // (never a view into a reused receive buffer), and a second copy per frame
-    // doubled the allocation rate and peak memory under overload.
-    this.buffer.push({ seq: this.seq, payload: bytes, receivedAtMs: performance.now() });
+    this.buffered += 1;
+    this.newestReceivedAtMs = performance.now();
+    if (this.buffered === 1) {
+      this.oldestReceivedAtMs = this.newestReceivedAtMs;
+    }
   }
 
   public drain(): void {
@@ -130,23 +140,15 @@ export class SttSession {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.inflightAbort?.abort();
     this.outbox.close();
   }
 
-  /** @internal Test-only — do not call from production code. */
-  public flushOnceForTest(flushLatenessMs: number): Promise<void> {
-    return this.flushDue(flushLatenessMs);
-  }
-
-  /** @internal Test-only — do not call from production code. */
   public maxBufferedFramesForTest(): number {
     return this.maxBufferedFrames;
   }
 
-  /** @internal Test-only — do not call from production code. */
   public bufferedFramesForTest(): number {
-    return this.buffer.length;
+    return this.buffered;
   }
 
   private closeWith(code: number, reason: string): void {
@@ -172,38 +174,31 @@ export class SttSession {
         const flushLatenessMs = Math.max(0, nowMs - this.nextDueMs);
         this.nextDueMs += this.config.flushIntervalMs;
         this.scheduleNextFlush();
-        void this.flushDue(flushLatenessMs);
+        void this.flush(flushLatenessMs);
       },
       Math.max(0, this.nextDueMs - performance.now()),
     );
   }
 
-  private flushDue(flushLatenessMs: number): Promise<void> {
-    if (this.inflight !== null || this.buffer.length === 0 || this.closed) {
+  public flush(flushLatenessMs: number): Promise<void> {
+    if (this.inflight !== null || this.buffered === 0 || this.closed) {
       return Promise.resolve();
     }
 
-    const frames = this.buffer.splice(0, this.buffer.length);
-    const oldest = frames[0];
-    const newest = frames[frames.length - 1];
-    if (oldest === undefined || newest === undefined) {
-      return Promise.resolve();
-    }
-    // Only the concatenated body and the edge frames' metadata outlive this
-    // call: the frame array becomes garbage now instead of being pinned (with
-    // a second copy of the same audio) until the request finishes.
     const batch: Batch = {
-      oldestSeq: oldest.seq,
-      newestSeq: newest.seq,
-      frames: frames.length,
-      oldestReceivedAtMs: oldest.receivedAtMs,
-      newestReceivedAtMs: newest.receivedAtMs,
-      body: concatFrames(frames),
+      oldestSeq: this.seq - this.buffered + 1,
+      newestSeq: this.seq,
+      frames: this.buffered,
+      oldestReceivedAtMs: this.oldestReceivedAtMs,
+      newestReceivedAtMs: this.newestReceivedAtMs,
+      body: this.pcm.subarray(0, this.buffered * FRAME_BYTES),
     };
+    // The body stays with the request; the next batch gets a fresh buffer.
+    this.pcm = new Uint8Array(this.batchBytes);
+    this.buffered = 0;
     const task = this.processBatch(batch, flushLatenessMs).finally(() => {
       if (this.inflight === task) {
         this.inflight = null;
-        this.inflightAbort = null;
       }
     });
     this.inflight = task;
@@ -213,11 +208,9 @@ export class SttSession {
   private async processBatch(batch: Batch, flushLatenessMs: number): Promise<void> {
     const { body } = batch;
     const startedAtMs = performance.now();
-    const abort = new AbortController();
-    this.inflightAbort = abort;
 
     try {
-      const prediction = await this.inference(body, this.config.cpuPasses, abort.signal);
+      const prediction = await this.inference(body, this.config.cpuPasses);
       if (!this.closed) {
         await this.outbox.enqueue(
           buildPartialMessage({
@@ -235,16 +228,7 @@ export class SttSession {
       if (this.closed) {
         return;
       }
-      const details =
-        error instanceof InferenceError
-          ? error
-          : new InferenceError({
-              stage: "inference_request",
-              kind: "connection_reset",
-              message: errorMessage(error),
-              inferenceStatus: null,
-              retryable: true,
-            });
+      const details = inferenceFailure(error);
       const nowMs = performance.now();
       await this.outbox.enqueue(
         buildErrorMessage({
@@ -260,93 +244,11 @@ export class SttSession {
           flushLatenessMs,
           inferenceElapsedMs: nowMs - startedAtMs,
           inflightGatewayBatches: 1,
-          gatewayBufferFrames: this.buffer.length,
+          gatewayBufferFrames: this.buffered,
           inferenceStatus: details.inferenceStatus,
           retryable: details.retryable,
         }),
       );
     }
-  }
-}
-
-export class BoundedOutbox {
-  private readonly socket: SocketLike;
-  private readonly depth: number;
-  private readonly queue: string[] = [];
-  private readonly waiters: Array<() => void> = [];
-  private closed = false;
-  private pendingBackpressure = 0;
-
-  public constructor(socket: SocketLike, depth: number) {
-    this.socket = socket;
-    this.depth = depth;
-  }
-
-  public async enqueue(message: string): Promise<void> {
-    while (!this.closed && this.occupiedSlots() >= this.depth) {
-      // Intentionally sequential: each wake re-checks capacity before enqueueing.
-      // biome-ignore lint/performance/noAwaitInLoops: back-pressure waiter loop
-      await new Promise<void>((resolve) => this.waiters.push(resolve)); // oxlint-disable-line no-await-in-loop
-    }
-    if (this.closed) {
-      return;
-    }
-    this.queue.push(message);
-    this.drain();
-  }
-
-  public drain(): void {
-    if (this.closed) {
-      return;
-    }
-    if (this.pendingBackpressure > 0) {
-      if ((this.socket.getBufferedAmount?.() ?? 0) > 0) {
-        return;
-      }
-      // The send loop below returns as soon as ws.send() reports -1, so
-      // pendingBackpressure is always 0 or 1 here; unconditional clear
-      // is correct under that invariant.
-      this.pendingBackpressure = 0;
-      this.resolveSpace();
-    }
-    while (this.queue.length > 0) {
-      const next = this.queue[0];
-      if (next === undefined) {
-        return;
-      }
-      const status = this.socket.send(next);
-      if (status === 0) {
-        // Bun dropped the message. Continuing would leave a silent seq gap
-        // for the client, so end the connection explicitly instead; Bun's
-        // close handler then tears the session down.
-        this.close();
-        this.socket.close(CLOSE_INTERNAL_ERROR, REASON_SEND_DROPPED);
-        return;
-      }
-      this.queue.shift();
-      if (status < 0) {
-        this.pendingBackpressure = 1;
-        this.resolveSpace();
-        return;
-      }
-      this.resolveSpace();
-    }
-  }
-
-  public close(): void {
-    this.closed = true;
-    this.queue.length = 0;
-    this.pendingBackpressure = 0;
-    while (this.waiters.length > 0) {
-      this.waiters.shift()?.();
-    }
-  }
-
-  private occupiedSlots(): number {
-    return this.queue.length + this.pendingBackpressure;
-  }
-
-  private resolveSpace(): void {
-    this.waiters.shift()?.();
   }
 }

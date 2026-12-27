@@ -2,6 +2,7 @@ defmodule SttGatewayWeb.SttWebSocketTest do
   use ExUnit.Case, async: false
 
   alias SttGateway.Inference
+  alias SttGateway.Inference.Request
   alias SttGatewayWeb.SttWebSocket
 
   defmodule FakeInference do
@@ -44,8 +45,7 @@ defmodule SttGatewayWeb.SttWebSocketTest do
     def call(conn, _opts), do: Plug.Conn.send_resp(conn, 200, "[1, 2]")
   end
 
-  # Never reads the request body, so Bandit never opens the HTTP/2 flow-
-  # control window past its initial 64 KiB: a larger body cannot be fully sent.
+  # Never reads the request body, so a body over the 64 KiB initial HTTP/2 window cannot be fully sent.
   defmodule HangingInference do
     @moduledoc false
     @behaviour Plug
@@ -61,8 +61,11 @@ defmodule SttGatewayWeb.SttWebSocketTest do
     server = start_supervised!({Bandit, plug: {FakeInference, self()}, port: 0, ip: :loopback})
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
     {:ok, state} = SttWebSocket.init([])
-    %{state: %{state | inference_url: "http://127.0.0.1:#{port}"}}
+    %{state: at(state, port)}
   end
+
+  defp at(state, port),
+    do: %{state | infer_request: Inference.template("http://127.0.0.1:#{port}", 4)}
 
   defp frame(seq), do: :binary.copy(<<seq::16>>, 320)
 
@@ -128,11 +131,22 @@ defmodule SttGatewayWeb.SttWebSocketTest do
     refute state.busy?
   end
 
+  test "a late flush posts every buffered frame", %{state: state} do
+    state = state |> start!() |> send_frames(1..150) |> flush()
+
+    assert_receive {:infer, body, _}, 2_000
+    assert body == Enum.map_join(1..150, &frame/1)
+
+    {partial, _state} = finish(state)
+
+    assert {partial["oldest_frame_seq"], partial["newest_frame_seq"], partial["frames"]} ==
+             {1, 150, 150}
+  end
+
   test "busy guard keeps one request in flight and ranges tile", %{state: state} do
     state = state |> start!() |> send_frames(1..2) |> flush()
     assert_receive {:infer, _, _}, 2_000
 
-    # Flush while the first request is still unacknowledged: no new request.
     state = state |> send_frames([3]) |> flush()
     assert state.busy?
     refute_receive {:infer, _, _}, 100
@@ -150,7 +164,6 @@ defmodule SttGatewayWeb.SttWebSocketTest do
 
   test "a crashing inference task still reports and clears busy?", %{state: state} do
     state = state |> start!() |> send_frames(1..2)
-    # An unknown Finch pool makes Finch.request raise inside the task.
     state = flush(%{state | finch_name: :no_such_finch})
 
     {error, state} = finish(state)
@@ -176,7 +189,7 @@ defmodule SttGatewayWeb.SttWebSocketTest do
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
-    state = %{state | inference_url: "http://127.0.0.1:#{port}"}
+    state = at(state, port)
     state = state |> start!() |> send_frames(1..3) |> flush()
 
     {error, state} = finish(state)
@@ -229,9 +242,6 @@ defmodule SttGatewayWeb.SttWebSocketTest do
     refute state.busy?
   end
 
-  # Regression: with Finch.request/3 the task blocked forever in
-  # :gen_statem.call once receive_timeout fired mid-body, so the socket stayed
-  # busy? and its buffer grew until OOM.
   test "a body larger than the HTTP/2 window still times out and clears busy?",
        %{state: state} do
     server =
@@ -240,8 +250,7 @@ defmodule SttGatewayWeb.SttWebSocketTest do
       )
 
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
-    state = %{state | inference_url: "http://127.0.0.1:#{port}"}
-    # 200 frames = 125 KiB, about twice the 64 KiB initial stream window.
+    state = at(state, port)
     state = state |> start!() |> send_frames(1..200) |> flush()
 
     assert_receive {:compute_finished, _, _} = msg, 3_000
@@ -262,7 +271,16 @@ defmodule SttGatewayWeb.SttWebSocketTest do
 
   test "request_async always sends :compute_finished" do
     ctx = %{oldest_seq: 1, newest_seq: 1, frames: 1}
-    :ok = Inference.request_async([frame(1)], 4, ctx, self(), "http://127.0.0.1:1", :no_such)
+
+    :ok =
+      Inference.request_async(%Request{
+        body: frame(1),
+        context: ctx,
+        caller: self(),
+        template: Inference.template("http://127.0.0.1:1", 4),
+        finch_name: :no_such
+      })
+
     assert_receive {:compute_finished, {:error, %{stage: :inference_request}}, ^ctx}, 2_000
   end
 end

@@ -1,11 +1,15 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"hash/fnv"
+	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -19,8 +23,6 @@ import (
 	json "github.com/goccy/go-json"
 )
 
-// hashRunner answers with an FNV-1a checksum of the exact body it received,
-// so a partial's checksum pins which bytes (and in which order) were sent.
 type hashRunner struct{}
 
 func (hashRunner) Infer(_ context.Context, body []byte, _ uint32) (protocol.Prediction, error) {
@@ -39,7 +41,6 @@ func fnv32(body []byte) uint32 {
 	return h.Sum32()
 }
 
-// seqFrame is a 640-byte frame whose content is unique per (session, seq).
 func seqFrame(sessionID, seq uint64) []byte {
 	frame := make([]byte, protocol.FrameBytes)
 	for i := 0; i < len(frame); i += 16 {
@@ -123,6 +124,83 @@ func TestInvalidFirstMessageClosesWith1002(t *testing.T) {
 	}
 }
 
+func TestTextAfterStartClosesWith1002(t *testing.T) {
+	t.Parallel()
+	url := startServer(t)
+	for name, payload := range map[string][]byte{
+		"short":      []byte(`{"type":"start"}`),
+		"frame size": bytes.Repeat([]byte("a"), protocol.FrameBytes),
+		"oversized":  bytes.Repeat([]byte("a"), 4*session.MaxMessageBytes),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn := dial(t, url)
+			write(t, conn, websocket.MessageText, []byte(`{"type":"start"}`))
+			write(t, conn, websocket.MessageBinary, seqFrame(0, 1))
+			write(t, conn, websocket.MessageText, payload)
+			expectClose(t, conn, websocket.StatusProtocolError)
+		})
+	}
+}
+
+// A start message may be longer than one audio frame.
+func TestPaddedStartIsAccepted(t *testing.T) {
+	t.Parallel()
+	conn := dial(t, startServer(t))
+	padded := append(bytes.Repeat([]byte(" "), 2*protocol.FrameBytes), []byte(`{"type":"start"}`)...)
+	write(t, conn, websocket.MessageText, padded)
+	write(t, conn, websocket.MessageBinary, make([]byte, 10))
+	expectClose(t, conn, websocket.StatusUnsupportedData)
+}
+
+// A connection that dies partway through a frame is an error, not a short (1003) or
+// complete message: the server drops it without sending a close frame.
+func TestConnectionLostMidFrameGetsNoCloseFrame(t *testing.T) {
+	t.Parallel()
+	addr := strings.TrimSuffix(strings.TrimPrefix(startServer(t), "ws://"), "/ws/stt")
+	const declared = 700
+	for _, sent := range []int{300, protocol.FrameBytes} {
+		t.Run(itoa(sent), func(t *testing.T) {
+			t.Parallel()
+			var dialer net.Dialer
+			conn, err := dialer.DialContext(t.Context(), "tcp", addr)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+			handshake := "GET /ws/stt HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\n" +
+				"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+			// Client frames carry a mask; an all-zero key leaves the payload as written.
+			start := append([]byte{0x81, 0x80 | 16, 0, 0, 0, 0}, `{"type":"start"}`...)
+			truncated := append([]byte{0x82, 0x80 | 126, declared >> 8, declared & 0xff, 0, 0, 0, 0}, make([]byte, sent)...)
+			for _, chunk := range [][]byte{[]byte(handshake), start, truncated} {
+				if _, err := conn.Write(chunk); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+			}
+			reader := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("handshake status = %d", resp.StatusCode)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatalf("close write: %v", err)
+			}
+			rest, err := io.ReadAll(reader)
+			if err != nil || len(rest) != 0 {
+				t.Fatalf("server sent % x (err %v) after a truncated frame, want nothing", rest, err)
+			}
+		})
+	}
+}
+
 func TestInvalidFrameSizeClosesWith1003(t *testing.T) {
 	t.Parallel()
 	url := startServer(t)
@@ -147,10 +225,6 @@ func itoa(n int) string {
 	return string(b)
 }
 
-// Streams paced frames on two concurrent sessions and checks every partial
-// tiles the sequence and carries the checksum of exactly its own frames,
-// concatenated in seq order (catches buffer aliasing, drops, reordering,
-// cross-session mixing).
 func TestPartialsTileSequenceWithExactBodies(t *testing.T) {
 	t.Parallel()
 	url := startServer(t)

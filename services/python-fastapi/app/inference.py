@@ -1,11 +1,25 @@
-import json
 from dataclasses import dataclass
-from typing import NamedTuple
+from functools import cache
 
 import aiohttp
 from pydantic import ValidationError
+from yarl import URL
 
+from app.config import get_settings
 from app.protocol import ErrorKind, ErrorStage, Prediction
+
+
+@cache
+def infer_url() -> URL:
+    return URL(get_settings().inference_url + "/infer")
+
+
+def _http_kind(status: int) -> tuple[ErrorKind, bool]:
+    if status == 429:
+        return ErrorKind.HTTP_429, True
+    if 500 <= status < 600:
+        return ErrorKind.HTTP_5XX, True
+    return ErrorKind.HTTP_5XX, False
 
 
 @dataclass(slots=True, frozen=True)
@@ -19,131 +33,52 @@ class InferenceError(Exception):
     def __post_init__(self) -> None:
         super().__init__(self.message)
 
-
-class InferenceErrorDetails(NamedTuple):
-    stage: ErrorStage
-    kind: ErrorKind
-    inference_status: int | None
-    retryable: bool
-
-
-def _classify_client_error(exc: Exception) -> InferenceErrorDetails:
-    if isinstance(exc, TimeoutError):
-        return InferenceErrorDetails(
+    @classmethod
+    def from_status(cls, status: int, message: str) -> InferenceError:
+        kind, retryable = _http_kind(status)
+        return cls(
             stage=ErrorStage.INFERENCE_REQUEST,
-            kind=ErrorKind.TIMEOUT,
-            inference_status=None,
-            retryable=True,
+            kind=kind,
+            message=message,
+            inference_status=status,
+            retryable=retryable,
         )
-    if isinstance(exc, aiohttp.ClientResponseError):
-        status = exc.status
-        if status == 429:
-            return InferenceErrorDetails(
-                stage=ErrorStage.INFERENCE_REQUEST,
-                kind=ErrorKind.HTTP_429,
-                inference_status=status,
-                retryable=True,
+
+    @classmethod
+    def from_exception(cls, exc: Exception) -> InferenceError:
+        message = str(exc) or exc.__class__.__name__
+        if isinstance(exc, TimeoutError):
+            return cls._without_status(ErrorKind.TIMEOUT, message)
+        if isinstance(exc, aiohttp.ClientResponseError):
+            return cls.from_status(exc.status, message)
+        if isinstance(exc, ValidationError):
+            return cls(
+                stage=ErrorStage.INFERENCE_RESPONSE_PARSE,
+                kind=ErrorKind.PARSE_ERROR,
+                message=message,
+                inference_status=None,
+                retryable=False,
             )
-        if 500 <= status < 600:
-            return InferenceErrorDetails(
-                stage=ErrorStage.INFERENCE_REQUEST,
-                kind=ErrorKind.HTTP_5XX,
-                inference_status=status,
-                retryable=True,
-            )
-        return InferenceErrorDetails(
+        return cls._without_status(ErrorKind.CONNECTION_RESET, message)
+
+    @classmethod
+    def _without_status(cls, kind: ErrorKind, message: str) -> InferenceError:
+        return cls(
             stage=ErrorStage.INFERENCE_REQUEST,
-            kind=ErrorKind.HTTP_5XX,
-            inference_status=status,
-            retryable=False,
-        )
-    if isinstance(exc, aiohttp.ClientError):
-        return InferenceErrorDetails(
-            stage=ErrorStage.INFERENCE_REQUEST,
-            kind=ErrorKind.CONNECTION_RESET,
+            kind=kind,
+            message=message,
             inference_status=None,
             retryable=True,
         )
-    if isinstance(exc, json.JSONDecodeError | ValidationError):
-        return InferenceErrorDetails(
-            stage=ErrorStage.INFERENCE_RESPONSE_PARSE,
-            kind=ErrorKind.PARSE_ERROR,
-            inference_status=None,
-            retryable=False,
-        )
-    return InferenceErrorDetails(
-        stage=ErrorStage.INFERENCE_REQUEST,
-        kind=ErrorKind.CONNECTION_RESET,
-        inference_status=None,
-        retryable=True,
-    )
 
 
-def _classify_status(status: int) -> InferenceErrorDetails | None:
-    if 200 <= status < 300:
-        return None
-    if status == 429:
-        return InferenceErrorDetails(
-            stage=ErrorStage.INFERENCE_REQUEST,
-            kind=ErrorKind.HTTP_429,
-            inference_status=status,
-            retryable=True,
-        )
-    if 500 <= status < 600:
-        return InferenceErrorDetails(
-            stage=ErrorStage.INFERENCE_REQUEST,
-            kind=ErrorKind.HTTP_5XX,
-            inference_status=status,
-            retryable=True,
-        )
-    return InferenceErrorDetails(
-        stage=ErrorStage.INFERENCE_REQUEST,
-        kind=ErrorKind.HTTP_5XX,
-        inference_status=status,
-        retryable=False,
-    )
-
-
-def _raise_inference_error(details: InferenceErrorDetails, message: str) -> None:
-    raise InferenceError(
-        stage=details.stage,
-        kind=details.kind,
-        message=message,
-        inference_status=details.inference_status,
-        retryable=details.retryable,
-    )
-
-
-async def run_inference(
-    inference_client: aiohttp.ClientSession, cpu_passes: int, body: bytes
-) -> Prediction:
+async def run_inference(inference_client: aiohttp.ClientSession, body: bytes) -> Prediction:
     try:
-        async with inference_client.post(
-            "/infer",
-            data=body,
-            headers={"x-cpu-passes": str(cpu_passes)},
-        ) as response:
-            if details := _classify_status(response.status):
-                _raise_inference_error(details, f"HTTP {response.status}")
-            payload = await response.read()
-        return Prediction.model_validate_json(payload)
-    except InferenceError:
-        raise
-    except json.JSONDecodeError as exc:
-        stage, kind, status, retryable = _classify_client_error(exc)
-        raise InferenceError(
-            stage=stage,
-            kind=kind,
-            message=str(exc) or exc.__class__.__name__,
-            inference_status=status,
-            retryable=retryable,
-        ) from exc
+        async with inference_client.post(infer_url(), data=body) as response:
+            status = response.status
+            payload = await response.read() if 200 <= status < 300 else None
+        if payload is not None:
+            return Prediction.model_validate_json(payload)
     except Exception as exc:
-        stage, kind, status, retryable = _classify_client_error(exc)
-        raise InferenceError(
-            stage=stage,
-            kind=kind,
-            message=str(exc) or exc.__class__.__name__,
-            inference_status=status,
-            retryable=retryable,
-        ) from exc
+        raise InferenceError.from_exception(exc) from exc
+    raise InferenceError.from_status(status, f"HTTP {status}")

@@ -11,7 +11,6 @@ import stt.config.Config;
 import stt.inference.Inference;
 import stt.session.Session;
 
-/** Wires the Helidon {@link WebServer} for the {@code /health} endpoint and the {@code /ws/stt} upgrade. */
 public final class SttServer {
 
     private static final String HEALTH_BODY = """

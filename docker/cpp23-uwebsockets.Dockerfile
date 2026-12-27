@@ -53,7 +53,9 @@ COPY services/cpp23-uwebsockets/MODULE.bazel.lock* ./
 COPY services/cpp23-uwebsockets/BUILD.bazel ./
 COPY services/cpp23-uwebsockets/third_party ./third_party
 
-RUN bazel fetch //...
+# Shut the server down: a builder that does not isolate processes per step would
+# otherwise reuse it, with this step's view of the files, in the build step below.
+RUN bazel fetch //... && bazel shutdown
 
 COPY services/cpp23-uwebsockets/src ./src
 COPY services/cpp23-uwebsockets/tests ./tests

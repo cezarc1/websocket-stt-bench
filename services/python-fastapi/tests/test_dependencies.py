@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 
 from aiohttp import ClientSession
@@ -15,6 +13,9 @@ def test_inference_client_is_reused_within_event_loop() -> None:
         assert first is second
         assert isinstance(first, ClientSession)
         assert not first.closed
+        assert first.headers["x-cpu-passes"] == "4"
+        assert first.timeout.total == 2.0
+        assert first.timeout.sock_read is None
 
         await close_inference_client()
         assert first.closed

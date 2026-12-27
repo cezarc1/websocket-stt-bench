@@ -7,9 +7,12 @@ export const DEFAULT_FLUSH_INTERVAL_MS = 1000;
 export const DEFAULT_FLUSH_PHASE_JITTER_MS = 0;
 export const DEFAULT_INFERENCE_URL = "http://inference-server:9000";
 export const DEFAULT_INFERENCE_TIMEOUT_MS = 2000;
+export const DEFAULT_INFERENCE_HTTP_CLIENTS = 32;
+const MAX_INFERENCE_HTTP_CLIENTS = 1024;
 export const DEFAULT_PORT = 7000;
 
 const TRAILING_SLASHES = /\/+$/;
+const DIGITS = /^\d+$/;
 
 export interface SessionConfig {
   readonly cpuPasses: number;
@@ -21,25 +24,13 @@ export interface SessionConfig {
 
 export interface AppConfig extends SessionConfig {
   readonly inferenceUrl: string;
+  readonly inferenceHttpClients: number;
   readonly port: number;
 }
 
-const FRAME_MS = 20;
+export const FRAME_MS = 20;
 
-/**
- * Per-session backlog cap, derived from the timeouts so it can never fire for
- * a session whose requests finish (even by timing out). Frames only pile up
- * while a flush waits: before the first flush (one interval plus the phase
- * jitter), or while the single in-flight request runs, which the inference
- * timeout bounds, plus up to one interval until the next tick takes them. The
- * longest healthy wait is therefore max(interval + jitter, timeout + interval)
- * = 3 s = 150 frames at the defaults; the cap is twice that (300 frames, 6 s,
- * ~190 KiB) so an event-loop stall of another full wait still passes. Only a
- * session whose flushes have stalled under sustained overload reaches it; it
- * is closed with 1013 instead of buffering until the process OOMs. Frames are
- * never dropped silently: the close tells the client the backlog was
- * abandoned.
- */
+/** Backlog cap: twice the longest healthy wait, max(interval + jitter, timeout + interval); overflow closes with 1013. */
 export function maxBufferedFrames(config: SessionConfig): number {
   const longestWaitMs = Math.max(
     config.flushIntervalMs + config.flushPhaseJitterMs,
@@ -59,6 +50,13 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       1,
       envInt(env, "INFERENCE_TIMEOUT_MS", DEFAULT_INFERENCE_TIMEOUT_MS),
     ),
+    inferenceHttpClients: envInt(
+      env,
+      "INFERENCE_HTTP_CLIENTS",
+      DEFAULT_INFERENCE_HTTP_CLIENTS,
+      1,
+      MAX_INFERENCE_HTTP_CLIENTS,
+    ),
     port: envInt(env, "PORT", DEFAULT_PORT),
   };
 }
@@ -67,14 +65,16 @@ function envInt(
   env: Record<string, string | undefined>,
   name: string,
   defaultValue: number,
+  min = 0,
+  max = Number.MAX_SAFE_INTEGER,
 ): number {
   const raw = env[name];
   if (raw === undefined || raw === "") {
     return defaultValue;
   }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    throw new Error(`${name} must be a non-negative integer`);
+  const parsed = DIGITS.test(raw) ? Number(raw) : Number.NaN;
+  if (!(parsed >= min && parsed <= max)) {
+    throw new Error(`${name} must be an integer in [${min}, ${max}]`);
   }
   return parsed;
 }

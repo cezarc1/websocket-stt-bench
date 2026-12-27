@@ -22,6 +22,7 @@ cc_library(
     copts = STRICT_COPTS,
     srcs = [
         "src/config.cpp",
+        "src/curl_support.cpp",
         "src/inference.cpp",
         "src/protocol.cpp",
         "src/server.cpp",
@@ -29,7 +30,9 @@ cc_library(
     ],
     hdrs = [
         "src/config.hpp",
+        "src/curl_support.hpp",
         "src/inference.hpp",
+        "src/ports.hpp",
         "src/protocol.hpp",
         "src/server.hpp",
         "src/session.hpp",

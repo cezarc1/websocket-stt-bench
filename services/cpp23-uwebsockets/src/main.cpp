@@ -4,16 +4,14 @@
 
 #include "config.hpp"
 #include "inference.hpp"
+#include "protocol.hpp"
 #include "server.hpp"
 
 int main() {
     try {
         const auto config = stt::load_config_from_process_env();
 
-        // Structured `runtime_versions` startup line — same pattern as the
-        // other gateways so the analyzer can identify the gateway under test.
-        // fprintf because Ubuntu Noble's libstdc++ (GCC 13) is missing <print>;
-        // %.*s with an explicit length keeps the string_view aware of bounds.
+        // fprintf: Ubuntu Noble's libstdc++ lacks <print>.
         const auto curl_version = stt::curl_version_string();
         (void)std::fprintf(
             stdout,

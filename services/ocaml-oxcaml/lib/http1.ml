@@ -37,7 +37,5 @@ let read_request reader =
      | Some (meth, path) ->
        (match%map read_headers reader with
         | `Ok headers -> Some { meth; path; headers }
-        (* Peer closed mid-headers: no headers; upgrade validation then rejects with 400,
-           same as a malformed upgrade. *)
         | `Eof -> Some { meth; path; headers = [] }))
 ;;

@@ -1,28 +1,8 @@
-(** Per-WebSocket-connection session state.
-
-    Three concurrent activities run for each open socket:
-    - {b receive loop}: reads framed PCM off the wire; enqueues each frame into a
-      per-connection buffer.
-    - {b flush loop}: ticks every [Config.flush_interval_ms]; drains the buffer; calls
-      [Inference.send]; then emits a [Partial] JSON on an outbound pipe.
-    - {b writer loop}: forwards JSON strings from the outbound pipe to the WebSocket as
-      text frames.
-
-    The load-bearing invariant is structural: the flush loop does not fork inference
-    work, so one session can have at most one in-flight inference request.
-
-    Frames violating the 640-byte size invariant cause a close 1003. Text frames sent
-    after the [Start] handshake cause a close 1002. *)
+(* The flush loop never forks inference work, so a session has at most one in-flight
+   inference request. *)
 
 open! Core
 open! Async
-
-type close_action =
-  | Continue
-  | Close of
-      { code : int
-      ; reason : string
-      }
 
 type t
 
@@ -32,9 +12,7 @@ val create
   -> outbound:string Pipe.Writer.t
   -> t
 
-(** Validate a freshly-received binary frame (the raw [Websocket_frame] string) and
-    enqueue it. *)
-val on_binary : t -> string -> close_action
+(** Returns 0, or 1003 when the frame is not [Protocol.frame_bytes] long. *)
+val on_binary : t -> Bigstring.t -> pos:int -> len:int -> mask_pos:int -> int
 
-(** Start the periodic flush loop. Returns when the outbound pipe closes. *)
 val run_flush_loop : t -> unit Deferred.t

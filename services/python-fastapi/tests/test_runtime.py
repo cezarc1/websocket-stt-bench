@@ -1,7 +1,3 @@
-"""Runtime guard: each image must assert its own exact interpreter and GIL state."""
-
-from __future__ import annotations
-
 import sys
 import sysconfig
 
@@ -83,9 +79,6 @@ def test_check_runtime_rejects_mismatches(
 
 
 def test_assert_runtime_matches_this_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Both images' test stages (3.15.2t and 3.15.2) run the suite: the guard
-    # must accept the interpreter when told the truth and reject the opposite
-    # GIL state.
     ft = sysconfig.get_config_var("Py_GIL_DISABLED") == 1
     monkeypatch.delenv("PY_VARIANT", raising=False)
     monkeypatch.setenv("PY_VERSION_EXPECTED", "{}.{}.{}".format(*sys.version_info[:3]))

@@ -1,5 +1,4 @@
-// cert-err33-c: on macOS arm64 doctest's CHECK expands DOCTEST_BREAK_INTO_DEBUGGER
-// to an unchecked `raise(SIGTRAP)`; the hit is in the macro, not in this file.
+// doctest's CHECK trips cert-err33-c on macOS arm64 (macro expansion).
 // NOLINTBEGIN(cert-err33-c)
 #include "inference.hpp"
 
@@ -32,10 +31,6 @@ TEST_CASE("curl easy handle active limit scales with HTTP/2 connection count") {
     CHECK(stt::max_active_easy_handles_for_client_count(4) == 256);
 }
 TEST_CASE("curl client hands the request body back with a failed transfer") {
-    // Nothing listens on loopback port 1, so the connect is refused at once and
-    // the request completes through harvest_completions, the same call site a
-    // successful response uses. Every other completion path shares the
-    // `complete()` helper, so this pins the contract for all of them.
     stt::CurlInferenceClient client{"http://127.0.0.1:1", std::chrono::seconds{5}, 1};
 
     std::vector<std::byte> body(stt::FRAME_BYTES, std::byte{0x2a});
@@ -52,6 +47,6 @@ TEST_CASE("curl client hands the request body back with a failed transfer") {
     const auto [ok, back] = returned.get();
     CHECK_FALSE(ok);
     CHECK(back.size() == stt::FRAME_BYTES);
-    CHECK(back.data() == original);  // same allocation, not a copy
+    CHECK(back.data() == original);
 }
 // NOLINTEND(cert-err33-c)

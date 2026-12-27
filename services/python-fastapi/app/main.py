@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import logging
 import sys
@@ -12,13 +10,7 @@ from fastapi import FastAPI, WebSocket
 from pydantic import ValidationError
 from starlette.types import Message
 
-from app.config import (
-    DEFAULT_CPU_PASSES,
-    DEFAULT_FLUSH_INTERVAL_MS,
-    DEFAULT_FLUSH_PHASE_JITTER_MS,
-    DEFAULT_MODEL_DELAY_MS,
-    settings_int,
-)
+from app.config import get_settings
 from app.dependencies import InferenceClientDep, close_inference_client
 from app.protocol import StartMessage
 from app.runtime import assert_runtime, log_runtime_versions
@@ -45,15 +37,8 @@ async def lifespan(app_: FastAPI) -> AsyncGenerator[None]:
     assert_runtime()
     log_runtime_versions(logger)
 
-    # Bound the per-loop default ThreadPoolExecutor to WORKER_THREADS. asyncio's
-    # default executor (when not set) sizes itself to min(32, os.cpu_count()+4) per
-    # loop, which under Granian mt mode (N loops) becomes N*32 threads -- too noisy
-    # for a benchmark comparing runtimes by configured worker count. The gateway's
-    # hot path is pure async I/O (aiohttp + Pydantic), so nothing currently submits
-    # work to this executor; it is bounded scaffolding for predictability and for
-    # parity with the Rust services, which use WORKER_THREADS to size their Tokio
-    # runtime.
-    workers = settings_int("WORKER_THREADS", 1)
+    # Caps the per-loop default executor (min(32, cpu+4) threads per Granian loop).
+    workers = get_settings().worker_threads
     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="app-worker-")
     asyncio.get_running_loop().set_default_executor(executor)
     logger.info("Server started w/ %d workers", workers)
@@ -69,8 +54,7 @@ app = FastAPI(title="websocket-stt-bench FastAPI", lifespan=lifespan)
 
 
 def is_start_message(message: Message) -> bool:
-    # A binary first frame has no "text" key (Starlette's receive_json would
-    # raise KeyError and drop the socket without a close code).
+    # A binary first frame has no "text" key.
     text = message.get("text")
     if text is None:
         return False
@@ -96,11 +80,12 @@ async def stt_socket(websocket: WebSocket, inference_client: InferenceClientDep)
         logger.warning("invalid start message")
         await websocket.close(code=1002, reason="first message must be start")
         return
+    settings = get_settings()
     await SttSession(
         websocket,
         inference_client,
-        cpu_passes=settings_int("CPU_PASSES", DEFAULT_CPU_PASSES),
-        model_delay_ms=settings_int("MODEL_DELAY_MS", DEFAULT_MODEL_DELAY_MS),
-        flush_interval_ms=max(1, settings_int("FLUSH_INTERVAL_MS", DEFAULT_FLUSH_INTERVAL_MS)),
-        flush_phase_jitter_ms=settings_int("FLUSH_PHASE_JITTER_MS", DEFAULT_FLUSH_PHASE_JITTER_MS),
+        cpu_passes=settings.cpu_passes,
+        model_delay_ms=settings.model_delay_ms,
+        flush_interval_ms=settings.flush_interval_ms,
+        flush_phase_jitter_ms=settings.flush_phase_jitter_ms,
     ).run()

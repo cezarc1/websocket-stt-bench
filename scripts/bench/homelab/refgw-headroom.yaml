@@ -1,0 +1,54 @@
+# Headroom check for the v2 harness: the reference gateway (stt-refgw, shipped
+# in the loadgen image) with 4 CPUs. If this passes with wide margins at a load
+# above every 1-vCPU gateway's edge, then the loadgen and the simulator are not
+# what limits those gateways. Applied and deleted by hand; not part of the chart.
+#
+#   kubectl -n stt-bench apply -f scripts/bench/homelab/refgw-headroom.yaml
+#   cluster_attempt.py --svc stt-refgw-gateway --port 3000 --label refgw-4cpu ...
+#   kubectl -n stt-bench delete -f scripts/bench/homelab/refgw-headroom.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stt-refgw-gateway
+  namespace: stt-bench
+  labels: { app: stt-refgw-gateway, harness: v2 }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: stt-refgw-gateway }
+  template:
+    metadata:
+      labels: { app: stt-refgw-gateway, harness: v2 }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: cezar-4090 }
+      imagePullSecrets: [{ name: ghcr-pull-secret }]
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: gateway
+          image: ghcr.io/cezarc1/websocket-stt-bench/loadgen:harness-v2
+          imagePullPolicy: Always
+          command: ["taskset", "-c", "0-3", "stt-refgw"]
+          args:
+            - --port=3000
+            - --inference-url=http://stt-inference-server.stt-bench.svc.cluster.local:9000
+            - --inference-clients=512
+          env:
+            - { name: TOKIO_WORKER_THREADS, value: "4" }
+          ports: [{ containerPort: 3000 }]
+          readinessProbe:
+            tcpSocket: { port: 3000 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: "4", memory: 4Gi }
+            limits: { cpu: "4", memory: 4Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stt-refgw-gateway
+  namespace: stt-bench
+  labels: { app: stt-refgw-gateway, harness: v2 }
+spec:
+  selector: { app: stt-refgw-gateway }
+  ports: [{ port: 3000, targetPort: 3000 }]

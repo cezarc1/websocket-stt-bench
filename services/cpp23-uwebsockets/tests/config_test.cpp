@@ -1,5 +1,4 @@
-// cert-err33-c: on macOS arm64 doctest's CHECK expands DOCTEST_BREAK_INTO_DEBUGGER
-// to an unchecked `raise(SIGTRAP)`; the hit is in the macro, not in this file.
+// doctest's CHECK trips cert-err33-c on macOS arm64 (macro expansion).
 // NOLINTBEGIN(cert-err33-c)
 #include "doctest/doctest.h"
 
@@ -15,8 +14,6 @@ using namespace std::chrono_literals;
 
 namespace {
 
-// In-memory env lookup — far simpler than mutating the process environment
-// and parallel-test-safe.
 stt::EnvLookup with_env(std::map<std::string, std::string> entries) {
     return [entries = std::move(entries)](std::string_view key) -> std::optional<std::string> {
         if (auto it = entries.find(std::string(key)); it != entries.end()) {
@@ -70,9 +67,7 @@ TEST_CASE("unparseable integer is an error") {
 }
 
 TEST_CASE("empty value falls back to default") {
-    // An env var defined with an empty value (e.g. `FOO=`) is a common shape
-    // in docker-compose; we treat that as "not set" so the gateway picks the
-    // default instead of trying to parse the empty string as a number.
+    // An empty env value (FOO=) counts as unset.
     const auto config = stt::load_config(with_env({{"CPU_PASSES", ""}}));
     CHECK(config.cpu_passes == 4);
 }

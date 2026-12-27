@@ -90,8 +90,6 @@ let test_partial_serializes_exact_field_set () =
   | _ -> Alcotest.fail "Partial.to_yojson must return Assoc"
 ;;
 
-(* The hand-rolled Partial.to_string must round-trip to the same 14 fields/values as the
-   Yojson reference path. *)
 let test_partial_to_string_roundtrips () =
   let partial : P.Partial.t =
     { type_ = "partial"
@@ -351,7 +349,6 @@ let test_inflight_capability_token_roundtrip () =
 module WF = Stt_ocaml_oxcaml.Websocket_frame
 module WH = Stt_ocaml_oxcaml.Websocket_handshake
 
-(* RFC 6455 §1.3 worked example: this exact key must produce this exact accept value. *)
 let test_accept_key_rfc_vector () =
   Alcotest.(check string)
     "rfc 6455 accept vector"
@@ -385,17 +382,14 @@ let test_frame_constructors () =
 
 let block = Async.Thread_safe.block_on_async_exn
 
-let reader_of_string s =
+let reader_of_chunks chunks =
   let open Async in
   let pr, pw = Pipe.create () in
-  Pipe.write_without_pushback pw s;
+  List.iter chunks ~f:(Pipe.write_without_pushback pw);
   Pipe.close pw;
   Reader.of_pipe (Core.Info.of_string "ws-test") pr
 ;;
 
-(* Minimal RFC 6455 client frame: FIN=1, given opcode, masked, 7/16-bit length, 4-byte
-   mask, masked payload. [masked] lets a test deliberately send an (illegal) unmasked
-   frame. *)
 let client_frame ?(masked = true) ?(fin = true) ~opcode ~payload () =
   let len = String.length payload in
   let b = Buffer.create (6 + len) in
@@ -403,10 +397,16 @@ let client_frame ?(masked = true) ?(fin = true) ~opcode ~payload () =
   let mask_bit = if masked then 0x80 else 0 in
   if len < 126
   then Buffer.add_char b (Char.of_int_exn (mask_bit lor len))
-  else (
+  else if len < 65536
+  then (
     Buffer.add_char b (Char.of_int_exn (mask_bit lor 126));
     Buffer.add_char b (Char.of_int_exn (len lsr 8));
-    Buffer.add_char b (Char.of_int_exn (len land 0xff)));
+    Buffer.add_char b (Char.of_int_exn (len land 0xff)))
+  else (
+    Buffer.add_char b (Char.of_int_exn (mask_bit lor 127));
+    for i = 7 downto 0 do
+      Buffer.add_char b (Char.of_int_exn ((len lsr (8 * i)) land 0xff))
+    done);
   let mask = "\x12\x34\x56\x78" in
   if masked
   then (
@@ -417,57 +417,81 @@ let client_frame ?(masked = true) ?(fin = true) ~opcode ~payload () =
   Buffer.contents b
 ;;
 
+(* Drives [handle_chunk] the way [Reader.read_one_chunk_at_a_time] does: unconsumed bytes
+   stay buffered and are re-offered with the next chunk. *)
+let feed chunks =
+  let h = WF.create_header () in
+  let frames = ref [] in
+  let on_frame buf ~pos =
+    let payload = WF.unmask_to_string buf ~pos ~len:h.payload_len ~mask_pos:(pos - 4) in
+    frames := (h.opcode, h.fin, payload) :: !frames;
+    0
+  in
+  let pending = ref "" in
+  let stopped = ref None in
+  List.iter chunks ~f:(fun chunk ->
+    pending := !pending ^ chunk;
+    if Option.is_none !stopped && not (String.is_empty !pending)
+    then (
+      let buf = Bigstring.of_string !pending in
+      let len = Bigstring.length buf in
+      let result =
+        WF.handle_chunk
+          h
+          ~on_frame
+          ~reject_early:(fun () -> 0)
+          ~wait:(fun () -> Async.return ())
+          buf
+          ~pos:0
+          ~len
+      in
+      match Async.Deferred.peek result with
+      | Some `Continue -> pending := ""
+      | Some (`Consumed (n, need)) ->
+        (match need with
+         | `Need k -> assert (n + k > len)
+         | `Need_unknown -> ());
+        pending := String.drop_prefix !pending n
+      | Some (`Stop code) | Some (`Stop_consumed (code, _)) -> stopped := Some code
+      | None -> Alcotest.fail "handle_chunk must answer synchronously"));
+  List.rev !frames, !stopped
+;;
+
+let single_frame ~label bytes =
+  match feed [ bytes ] with
+  | [ frame ], None -> frame
+  | _, Some code -> Alcotest.failf "%s: unexpected close %d" label code
+  | frames, None -> Alcotest.failf "%s: got %d frames" label (List.length frames)
+;;
+
 let test_masked_text_roundtrips () =
-  block (fun () ->
-    let open Async in
-    let%bind reader = reader_of_string (client_frame ~opcode:1 ~payload:"hello" ()) in
-    match%map WF.read reader with
-    | `Ok frame ->
-      (match frame.opcode with
-       | WF.Text -> ()
-       | _ -> Alcotest.fail "expected Text");
-      Alcotest.(check string) "unmasked payload" "hello" frame.payload
-    | `Eof -> Alcotest.fail "unexpected Eof"
-    | `Error e -> Alcotest.failf "unexpected Error %s" e)
-;;
-
-let test_unmasked_client_rejected () =
-  block (fun () ->
-    let open Async in
-    let%bind reader =
-      reader_of_string (client_frame ~masked:false ~opcode:1 ~payload:"x" ())
-    in
-    match%map WF.read reader with
-    | `Error _ -> ()
-    | `Ok _ -> Alcotest.fail "RFC 6455 §5.1: unmasked client frame must be rejected"
-    | `Eof -> Alcotest.fail "unexpected Eof")
-;;
-
-let test_fragmented_control_frame_rejected () =
-  block (fun () ->
-    let open Async in
-    (* opcode 9 = Ping (control); RFC 6455 §5.5 forbids a fragmented (FIN=0) control
-       frame. *)
-    let%bind reader =
-      reader_of_string (client_frame ~fin:false ~opcode:9 ~payload:"ab" ())
-    in
-    match%map WF.read reader with
-    | `Error _ -> ()
-    | `Ok _ -> Alcotest.fail "fragmented control frame must be rejected"
-    | `Eof -> Alcotest.fail "unexpected Eof")
+  let opcode, fin, payload =
+    single_frame ~label:"text" (client_frame ~opcode:1 ~payload:"hello" ())
+  in
+  Alcotest.(check (triple int bool string))
+    "text frame"
+    (1, true, "hello")
+    (opcode, fin, payload)
 ;;
 
 let expect_frame_error ~label bytes =
-  block (fun () ->
-    let open Async in
-    let%bind reader = reader_of_string bytes in
-    match%map WF.read reader with
-    | `Error _ -> ()
-    | `Ok _ -> Alcotest.failf "%s: must be rejected" label
-    | `Eof -> Alcotest.failf "%s: unexpected Eof" label)
+  match feed [ bytes ] with
+  | _, Some code -> Alcotest.(check int) label 1002 code
+  | _, None -> Alcotest.failf "%s: must be rejected" label
 ;;
 
-(* RFC 6455 §5.2: RSV1-3 must be 0 without a negotiated extension. *)
+let test_unmasked_client_rejected () =
+  expect_frame_error
+    ~label:"RFC 6455 5.1: unmasked client frame"
+    (client_frame ~masked:false ~opcode:1 ~payload:"x" ())
+;;
+
+let test_fragmented_control_frame_rejected () =
+  expect_frame_error
+    ~label:"fragmented control frame"
+    (client_frame ~fin:false ~opcode:9 ~payload:"ab" ())
+;;
+
 let test_rsv_bits_rejected () =
   let frame = client_frame ~opcode:2 ~payload:"x" () in
   let rsv1 = Bytes.of_string frame in
@@ -475,8 +499,6 @@ let test_rsv_bits_rejected () =
   expect_frame_error ~label:"RSV1 set" (Bytes.to_string rsv1)
 ;;
 
-(* A 64-bit length with the MSB set used to read as a negative int and raise inside
-   [Bytes.create] (no close frame, wedged session) instead of yielding [`Error]. *)
 let test_64bit_length_msb_rejected () =
   expect_frame_error
     ~label:"64-bit length with MSB set"
@@ -484,25 +506,59 @@ let test_64bit_length_msb_rejected () =
 ;;
 
 let test_64bit_length_decodes () =
-  block (fun () ->
-    let open Async in
-    let payload = String.init 70_000 ~f:(fun i -> Char.of_int_exn (i land 0xff)) in
-    let header = Bytes.create 10 in
-    Bytes.set header 0 '\x82';
-    Bytes.set header 1 '\xff';
-    Stdlib.Bytes.set_int64_be header 2 (Int64.of_int (String.length payload));
-    (* All-zero mask: masked bytes == payload bytes. *)
-    let%bind reader =
-      reader_of_string (Bytes.to_string header ^ "\x00\x00\x00\x00" ^ payload)
-    in
-    match%map WF.read reader with
-    | `Ok frame ->
-      Alcotest.(check bool)
-        "64-bit payload intact"
-        true
-        (String.equal frame.payload payload)
-    | `Eof -> Alcotest.fail "unexpected Eof"
-    | `Error e -> Alcotest.failf "unexpected Error %s" e)
+  let payload = String.init 70_000 ~f:(fun i -> Char.of_int_exn (i land 0xff)) in
+  let header = Bytes.create 10 in
+  Bytes.set header 0 '\x82';
+  Bytes.set header 1 '\xff';
+  Stdlib.Bytes.set_int64_be header 2 (Int64.of_int (String.length payload));
+  let _, _, got =
+    single_frame ~label:"64-bit" (Bytes.to_string header ^ "\x00\x00\x00\x00" ^ payload)
+  in
+  Alcotest.(check bool) "64-bit payload intact" true (String.equal got payload)
+;;
+
+let split_stream =
+  let pcm i = String.init 640 ~f:(fun j -> Char.of_int_exn ((i + j) land 0xff)) in
+  String.concat
+    [ client_frame ~opcode:1 ~payload:{|{"type":"start"}|} ()
+    ; client_frame ~opcode:2 ~payload:(pcm 1) ()
+    ; client_frame ~opcode:9 ~payload:"ping" ()
+    ; client_frame ~opcode:2 ~payload:(pcm 2) ()
+    ; client_frame ~fin:false ~opcode:2 ~payload:(String.prefix (pcm 3) 100) ()
+    ; client_frame ~opcode:0 ~payload:(String.drop_prefix (pcm 3) 100) ()
+    ; client_frame ~opcode:10 ~payload:"" ()
+    ; client_frame ~opcode:8 ~payload:"\x03\xe8" ()
+    ]
+;;
+
+let check_splits ~label stream =
+  let expected = feed [ stream ] in
+  let n = String.length stream in
+  for k = 0 to n do
+    let got = feed [ String.prefix stream k; String.drop_prefix stream k ] in
+    if not ([%equal: (int * bool * string) list * int option] got expected)
+    then Alcotest.failf "%s: split at %d differs" label k
+  done;
+  let bytewise = feed (List.init n ~f:(fun i -> String.of_char stream.[i])) in
+  Alcotest.(check bool)
+    (label ^ ": byte-at-a-time matches")
+    true
+    ([%equal: (int * bool * string) list * int option] bytewise expected);
+  expected
+;;
+
+let test_split_at_every_offset () =
+  let frames, stopped = check_splits ~label:"valid stream" split_stream in
+  Alcotest.(check int) "all frames parsed" 8 (List.length frames);
+  Alcotest.(check (option int)) "no protocol stop" None stopped;
+  let rsv = client_frame ~opcode:2 ~payload:"x" () in
+  let bad = Bytes.of_string rsv in
+  Bytes.set bad 0 (Char.of_int_exn (Char.to_int rsv.[0] lor 0x40));
+  let frames, stopped =
+    check_splits ~label:"error stream" (split_stream ^ Bytes.to_string bad)
+  in
+  Alcotest.(check int) "frames before the bad one" 8 (List.length frames);
+  Alcotest.(check (option int)) "RSV stops with 1002" (Some 1002) stopped
 ;;
 
 let test_close_payload_validation () =
@@ -518,7 +574,6 @@ let test_close_payload_validation () =
   check "4999 app range" true "\x13\x87"
 ;;
 
-(* Decode the unmasked server frames the gateway wrote, as (opcode, payload). *)
 let parse_server_frames s =
   let rec go pos acc =
     if pos >= String.length s
@@ -542,8 +597,6 @@ let test_config : Stt_ocaml_oxcaml.Config.t =
   { port = 0
   ; inference_host = "127.0.0.1"
   ; inference_port = 9
-  ; inference_http_clients = 1
-  ; worker_threads = 1
   ; flush_interval_ms = 1000
   ; flush_phase_jitter_ms = 0
   ; cpu_passes = 4
@@ -551,18 +604,14 @@ let test_config : Stt_ocaml_oxcaml.Config.t =
   }
 ;;
 
-(* Feed [input] (concatenated client frames) through a full [Websocket_connection.run] and
-   return the server frames it wrote plus how long teardown took. No flush tick fires
-   (interval 1 s), so no inference request is made. *)
-let run_connection client_bytes =
+let run_connection_chunks chunks =
   block (fun () ->
     let open Async in
-    let%bind reader = reader_of_string client_bytes in
+    let%bind reader = reader_of_chunks chunks in
     let out_r, out_w = Pipe.create () in
     let%bind writer, `Closed_and_flushed_downstream flushed =
       Writer.of_pipe (Info.of_string "ws-test-out") out_w
     in
-    (* Drain concurrently: the pipe-backed writer only flushes once its output is read. *)
     let chunks = Pipe.to_list out_r in
     let started = Time_ns.now () in
     let%bind () =
@@ -580,12 +629,9 @@ let run_connection client_bytes =
     parse_server_frames (String.concat chunks), elapsed)
 ;;
 
+let run_connection client_bytes = run_connection_chunks [ client_bytes ]
 let start_json = {|{"type":"start"}|}
 
-(* RFC 6455 §5.4: a fragmented start (with a Ping interleaved) and a fragmented 640-byte
-   PCM frame must be reassembled. Pre-fix the 320-byte first fragment was taken as a whole
-   frame (→ 1003) and the start fragment as invalid JSON (→ 1002). Also checks the normal
-   client close is answered with 1000 and torn down well inside one flush interval. *)
 let test_fragmented_messages_reassembled () =
   let pcm = String.make 640 '\x01' in
   let input =
@@ -642,9 +688,161 @@ let test_fragmentation_violations_close_1002 () =
     (start ^ client_frame ~opcode:8 ~payload:"\x03" ())
 ;;
 
-(* Regression guard for the timeout/cancellation fix: a silent inference server that never
-   responds must see EXACTLY ONE inbound connection for one [Inference.send] — the
-   orphaned (timed-out) request must not redial. Pre-fix this produced two requests. *)
+let test_first_message_and_frame_size_closes () =
+  let start = client_frame ~opcode:1 ~payload:start_json () in
+  expect_close ~label:"non-JSON start" ~code:1002 (client_frame ~opcode:1 ~payload:"x" ());
+  expect_close
+    ~label:"binary first"
+    ~code:1002
+    (client_frame ~opcode:2 ~payload:(String.make 640 'a') ());
+  List.iter [ 0; 639; 641 ] ~f:(fun size ->
+    expect_close
+      ~label:(sprintf "%d-byte frame" size)
+      ~code:1003
+      (start
+       ^ client_frame ~opcode:2 ~payload:(String.make 640 'a') ()
+       ^ client_frame ~opcode:2 ~payload:(String.make size 'a') ()))
+;;
+
+let test_stop_ignores_later_frames () =
+  let start = client_frame ~opcode:1 ~payload:start_json () in
+  let pcm = String.make 640 'a' in
+  let tail =
+    client_frame ~opcode:2 ~payload:pcm ()
+    ^ client_frame ~opcode:9 ~payload:"p" ()
+    ^ client_frame ~opcode:8 ~payload:"\x03\xe8" ()
+  in
+  expect_close
+    ~label:"client close"
+    ~code:1000
+    (start ^ client_frame ~opcode:8 ~payload:"\x03\xe8" () ^ tail);
+  expect_close
+    ~label:"wrong size"
+    ~code:1003
+    (start ^ client_frame ~opcode:2 ~payload:"x" () ^ tail);
+  let rsv = Bytes.of_string (client_frame ~opcode:2 ~payload:pcm ()) in
+  Bytes.set rsv 0 (Char.of_int_exn (Char.to_int (Bytes.get rsv 0) lor 0x40));
+  expect_close ~label:"reserved bit" ~code:1002 (start ^ Bytes.to_string rsv ^ tail)
+;;
+
+let test_frame_larger_than_reader_buffer () =
+  let big_start = {|{"type":"start"|} ^ String.make 200_000 ' ' ^ "}" in
+  let frame = client_frame ~opcode:1 ~payload:big_start () in
+  let chunks =
+    List.init
+      ((String.length frame + 49_999) / 50_000)
+      ~f:(fun i ->
+        String.sub
+          frame
+          ~pos:(i * 50_000)
+          ~len:(Int.min 50_000 (String.length frame - (i * 50_000))))
+  in
+  match
+    run_connection_chunks
+      (chunks
+       @ [ client_frame ~opcode:2 ~payload:(String.make 640 'a') ()
+         ; client_frame ~opcode:8 ~payload:"\x03\xe8" ()
+         ])
+  with
+  | [ (8, close) ], _ -> Alcotest.(check int) "normal close" 1000 (close_code_of close)
+  | frames, _ -> Alcotest.failf "expected one close, got %d frames" (List.length frames)
+;;
+
+let test_header_errors_close_before_mask () =
+  List.iter
+    [ "\x09\x80"; "\x89\xfe\x00\x7e"; "\x82\xff\x80\x00\x00\x00\x00\x00\x00\x00" ]
+    ~f:(fun bytes ->
+      expect_close ~label:(String.Hexdump.to_string_hum bytes) ~code:1002 bytes)
+;;
+
+let test_oversized_frames_refused_on_header () =
+  let start = client_frame ~opcode:1 ~payload:start_json () in
+  let header ~byte0 len =
+    let b = Bytes.create 14 in
+    Bytes.set b 0 byte0;
+    Bytes.set b 1 '\xff';
+    Stdlib.Bytes.set_int64_be b 2 (Int64.of_int len);
+    Bytes.to_string b
+  in
+  expect_close ~label:"500 MiB text" ~code:1002 (start ^ header ~byte0:'\x81' (500 lsl 20));
+  expect_close
+    ~label:"500 MiB binary"
+    ~code:1003
+    (start ^ header ~byte0:'\x82' (500 lsl 20));
+  expect_close
+    ~label:"continuation past 1 MiB"
+    ~code:1009
+    (start
+     ^ client_frame ~fin:false ~opcode:2 ~payload:"ab" ()
+     ^ header ~byte0:'\x00' (2 lsl 20))
+;;
+
+module FB = Stt_ocaml_oxcaml.Frame_buffer
+
+let pcm_n i = String.init 640 ~f:(fun j -> Char.of_int_exn (((i * 7) + j) land 0xff))
+let at i = Time_ns.add Time_ns.epoch (Time_ns.Span.of_int_ms i)
+
+let push fb i =
+  let mask = "\x9a\x3c\xe1\x05" in
+  let masked =
+    String.mapi (pcm_n i) ~f:(fun j c ->
+      Char.of_int_exn (Char.to_int c lxor Char.to_int mask.[j land 3]))
+  in
+  let buf = Bigstring.of_string ("junk!!!" ^ mask ^ masked) in
+  FB.push fb ~seq:i ~received_at:(at i) buf ~pos:11 ~len:640 ~mask_pos:7
+;;
+
+let check_drain label fb ~first ~last =
+  let d = Option.value_exn (FB.drain fb) in
+  let expected =
+    String.concat (List.init (last - first + 1) ~f:(fun k -> pcm_n (first + k)))
+  in
+  Alcotest.(check string)
+    (label ^ " body")
+    expected
+    (Stdlib.Bytes.sub_string d.body 0 d.body_len);
+  Alcotest.(check (list int))
+    (label ^ " seqs and count")
+    [ first; last; last - first + 1 ]
+    [ d.oldest_seq; d.newest_seq; d.frame_count ];
+  Alcotest.(check bool)
+    (label ^ " timestamps")
+    true
+    (Time_ns.equal d.oldest_received_at (at first)
+     && Time_ns.equal d.newest_received_at (at last));
+  d
+;;
+
+let test_frame_buffer () =
+  let fb = FB.create () in
+  Alcotest.(check bool) "empty drain" true (Option.is_none (FB.drain fb));
+  push fb 1;
+  push fb 2;
+  let d1 = check_drain "first" fb ~first:1 ~last:2 in
+  let d1_body = Stdlib.Bytes.sub_string d1.body 0 d1.body_len in
+  push fb 3;
+  let d2 = check_drain "second" fb ~first:3 ~last:3 in
+  Alcotest.(check bool)
+    "second batch in the spare buffer"
+    false
+    (phys_equal d1.body d2.body);
+  Alcotest.(check string)
+    "in-flight batch untouched"
+    d1_body
+    (Stdlib.Bytes.sub_string d1.body 0 d1.body_len);
+  Alcotest.(check bool) "empty drain between batches" true (Option.is_none (FB.drain fb));
+  push fb 4;
+  let d3 = check_drain "third" fb ~first:4 ~last:4 in
+  Alcotest.(check bool)
+    "third batch reuses the first buffer"
+    true
+    (phys_equal d1.body d3.body);
+  for i = 5 to 74 do
+    push fb i
+  done;
+  ignore (check_drain "late flush past 64 frames" fb ~first:5 ~last:74 : FB.drained)
+;;
+
 let test_silent_inference_times_out_without_redial () =
   block (fun () ->
     let open Async in
@@ -662,8 +860,6 @@ let test_silent_inference_times_out_without_redial () =
       { port = 0
       ; inference_host = "127.0.0.1"
       ; inference_port = port
-      ; inference_http_clients = 1
-      ; worker_threads = 1
       ; flush_interval_ms = 1000
       ; flush_phase_jitter_ms = 0
       ; cpu_passes = 4
@@ -678,7 +874,7 @@ let test_silent_inference_times_out_without_redial () =
         inference
         ~conn
         ~capability
-        ~body:[ String.make 640 '\000' ]
+        ~body:(Bytes.make 640 '\000')
         ~body_len:640
     in
     (match outcome.result with
@@ -688,7 +884,6 @@ let test_silent_inference_times_out_without_redial () =
         | _ -> Alcotest.failf "expected Timeout, got kind=%s" e.message)
      | Ok _ -> Alcotest.fail "silent server must not yield Ok");
     Alcotest.(check int) "exactly one request before timeout" 1 !connections;
-    (* Wait well past the 2 s deadline: a buggy orphan would redial here. *)
     let%bind () = Clock_ns.after (Time_ns.Span.of_sec 1.5) in
     Alcotest.(check int) "no redial after timeout" 1 !connections;
     let%bind () = Stt_ocaml_oxcaml.Inference.close_conn conn in
@@ -762,6 +957,7 @@ let () =
         ; test_case "RSV bits rejected" `Quick test_rsv_bits_rejected
         ; test_case "64-bit length MSB rejected" `Quick test_64bit_length_msb_rejected
         ; test_case "64-bit length decodes" `Quick test_64bit_length_decodes
+        ; test_case "split at every offset" `Quick test_split_at_every_offset
         ; test_case "close payload validation" `Quick test_close_payload_validation
         ] )
     ; ( "websocket_connection"
@@ -773,6 +969,24 @@ let () =
             "fragmentation violations close 1002"
             `Quick
             test_fragmentation_violations_close_1002
+        ; test_case
+            "bad first message 1002, wrong frame size 1003"
+            `Quick
+            test_first_message_and_frame_size_closes
+        ; test_case "stop ignores later frames" `Quick test_stop_ignores_later_frames
+        ; test_case
+            "frame larger than the reader buffer"
+            `Quick
+            test_frame_larger_than_reader_buffer
+        ; test_case
+            "header errors close before the mask"
+            `Quick
+            test_header_errors_close_before_mask
+        ; test_case
+            "oversized frames refused on header"
+            `Quick
+            test_oversized_frames_refused_on_header
+        ; test_case "frame buffer" `Quick test_frame_buffer
         ] )
     ; ( "inference_timeout"
       , [ test_case

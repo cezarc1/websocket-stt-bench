@@ -1,12 +1,6 @@
 open! Core
 open! Async
 
-(** Low-overhead process diagnostics and sampled traces for OxCaml benchmark experiments.
-
-    Diagnostics are opt-in via [OXCAML_DIAG=1]. When disabled, record functions are cheap
-    no-ops and no stderr output is emitted. Sampled Chrome trace output is separately
-    opt-in via [OXCAML_TRACE=1]. *)
-
 module Config : sig
   type t =
     { enabled : bool

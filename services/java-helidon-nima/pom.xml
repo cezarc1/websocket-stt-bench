@@ -60,14 +60,10 @@
             <artifactId>helidon-webserver-websocket</artifactId>
         </dependency>
 
-        <!-- Helidon WebClient with HTTP/2 (h2c, prior knowledge). -->
+        <!-- Helidon WebClient (HTTP/1.1 keep-alive) for the inference server. -->
         <dependency>
             <groupId>io.helidon.webclient</groupId>
             <artifactId>helidon-webclient</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>io.helidon.webclient</groupId>
-            <artifactId>helidon-webclient-http2</artifactId>
         </dependency>
 
         <!-- Logging shim — Helidon expects SLF4J/JUL. -->

@@ -6,7 +6,6 @@ final case class Config(
     port: Int,
     inferenceUrl: String,
     inferenceTimeout: FiniteDuration,
-    inferenceHttpClients: Int,
     cpuPasses: Int,
     modelDelayMs: Long,
     flushInterval: FiniteDuration,
@@ -21,7 +20,6 @@ object Config:
   val DefaultPort: Int = 2500
   val DefaultInferenceUrl: String = "http://inference-server:9000"
   val DefaultInferenceTimeoutMs: Long = 2000L
-  val DefaultInferenceHttpClients: Int = 4
   val DefaultCpuPasses: Int = 4
   val DefaultModelDelayMs: Long = 75L
   val DefaultFlushIntervalMs: Long = 1000L
@@ -33,8 +31,6 @@ object Config:
       port = envLong(env, "PORT", DefaultPort.toLong).toInt,
       inferenceUrl = envString(env, "INFERENCE_URL", DefaultInferenceUrl).replaceAll("/+$", ""),
       inferenceTimeout = envLong(env, "INFERENCE_TIMEOUT_MS", DefaultInferenceTimeoutMs).millis,
-      inferenceHttpClients =
-        math.max(1L, envLong(env, "INFERENCE_HTTP_CLIENTS", DefaultInferenceHttpClients.toLong)).toInt,
       cpuPasses = math.max(1L, envLong(env, "CPU_PASSES", DefaultCpuPasses.toLong)).toInt,
       modelDelayMs = math.max(0L, envLong(env, "MODEL_DELAY_MS", DefaultModelDelayMs)),
       flushInterval = math.max(1L, envLong(env, "FLUSH_INTERVAL_MS", DefaultFlushIntervalMs)).millis,

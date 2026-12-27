@@ -1,15 +1,3 @@
-(** Wire-protocol marshalling.
-
-    Matches the shared protocol contract in [CLAUDE.md] and
-    [loadgen/rust/src/protocol.rs]. Boundary validation is strict:
-    - [Start_message.of_yojson] rejects unknown fields and wrong [type] tags.
-    - [Infer_response.of_yojson] rejects unknown fields from the inference server (the
-      gateway never produces fields the client schema didn't expect).
-    - [Partial.to_yojson] emits exactly the 14 fields the conformance
-      [partial_schema_and_golden] case enforces. *)
-
-(** Wire-shared error vocabulary (mirrors [loadgen/rust/src/protocol.rs] ErrorStage /
-    ErrorKind). Sum types internally; {!to_wire} produces the exact wire string. *)
 module Error_stage : sig
   type t =
     | Inference_request
@@ -70,9 +58,6 @@ module Partial : sig
   val to_string : t -> string
 end
 
-(** Mid-session error envelope. Field set matches
-    [loadgen/rust/src/protocol.rs::ErrorMessage] exactly; loadgen decodes with
-    [deny_unknown_fields] so missing/extra fields fail parse. *)
 module Error : sig
   type t =
     { type_ : string
@@ -97,6 +82,5 @@ module Error : sig
   val to_string : t -> string
 end
 
-(** Frame size assertion: every binary frame on the wire must be exactly 640 bytes (16 kHz
-    × 20 ms × 2 bytes = 640). *)
+(* 640 bytes: 16 kHz x 20 ms x 2 bytes. *)
 val frame_bytes : int

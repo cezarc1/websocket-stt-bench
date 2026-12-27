@@ -12,6 +12,7 @@ stt-stub.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hdrhistogram.workspace = true
+libc.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

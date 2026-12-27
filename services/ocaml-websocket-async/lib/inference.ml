@@ -6,8 +6,6 @@ type t =
   ; where : Tcp.Where_to_connect.inet
   }
 
-(* Everything in the request head except [Content-Length] is constant for the life of the
-   process, so build it once instead of per flush. *)
 let create (config : Config.t) =
   { header_prefix =
       sprintf
@@ -24,35 +22,15 @@ let create (config : Config.t) =
   }
 ;;
 
-(* Matches the Rust gateway's 2 s request deadline. The inference simulator's p99 is ~300
-   ms (75 ms model delay + batch wait + long tail), so 2 s is generous headroom while
-   still bounding a stall. *)
+(* Matches the Rust gateway's 2 s request deadline. *)
 let request_timeout = Time_ns.Span.of_ms 2000.
 
-(* [epoch] fences a request against the connection generation [send] observed when it
-   started. Async cannot cancel the in-flight [do_request] when [Clock_ns.with_timeout]
-   fires, so [send] bumps [epoch] on timeout/exn; the abandoned request then sees a stale
-   epoch and must not mutate [conn] or reuse/redial its socket (otherwise it could resend
-   the batch onto the next flush's connection — the bug the timeout path used to have). *)
-type conn =
-  { mutable rw : (Reader.t * Writer.t) option
-  ; mutable epoch : int
-  }
+(* [epoch] fences an abandoned request (Async cannot cancel it after a timeout) from
+   mutating [conn] or reusing its socket. *)
+type conn = Http1_client.conn
 
-let create_conn () = { rw = None; epoch = 0 }
-
-let close_rw (reader, writer) =
-  let%bind () = Writer.close writer in
-  Reader.close reader
-;;
-
-let close_conn conn =
-  match conn.rw with
-  | None -> return ()
-  | Some rw ->
-    conn.rw <- None;
-    close_rw rw
-;;
+let create_conn = Http1_client.create_conn
+let close_conn = Http1_client.close_conn
 
 module Stage = Protocol.Error_stage
 module Kind = Protocol.Error_kind
@@ -76,72 +54,22 @@ let connection_reset message =
   err ~stage:Stage.Inference_request ~kind:Kind.Connection_reset ~message ~status:None
 ;;
 
-let parse_status_line line =
-  match String.split line ~on:' ' with
-  | _ :: code :: _ -> Int.of_string_opt code
-  | _ -> None
-;;
-
-(* With keep-alive the body must be framed by Content-Length (not read-to-EOF) or the next
-   request on the same socket desyncs. A chunked response would also desync our framed
-   reader, so reject it rather than silently mis-parse — the inference server (axum)
-   always sends Content-Length for our small JSON, so this is purely defensive. *)
-let read_response_head reader =
-  match%bind Reader.read_line reader with
-  | `Eof -> return `Closed
-  | `Ok status_line ->
-    (match parse_status_line status_line with
-     | None -> return (`Bad_status status_line)
-     | Some status ->
-       (match%bind Http1.read_headers reader with
-        | `Eof -> return `Closed
-        | `Ok headers ->
-          (match Http1.find headers "transfer-encoding" with
-           | Some _ -> return `Chunked_unsupported
-           | None ->
-             (match Http1.find headers "content-length" with
-              | None -> return `No_length
-              | Some v ->
-                (match Int.of_string_opt v with
-                 | Some len -> return (`Ok (status, len))
-                 | None -> return `No_length)))))
-;;
-
-let read_exact reader ~len =
-  let buf = Bytes.create len in
-  match%bind Reader.really_read reader ~len buf with
-  | `Eof _ -> return None
-  (* [buf] is freshly allocated here and not mutated after the read, so handing it off as
-     an immutable string with [unsafe_to_string] avoids a copy and is sound. *)
-  | `Ok -> return (Some (Bytes.unsafe_to_string ~no_mutation_while_string_reachable:buf))
-;;
-
-let write_request t writer ~body ~body_len =
-  (* HTTP/1.1 default is keep-alive — no [Connection: close]. The frame strings are
-     written sequentially after the head; the Writer buffers them so this is a single
-     flush, no concat allocation. *)
-  Writer.write writer t.header_prefix;
-  Writer.write writer (sprintf "Content-Length: %d\r\n\r\n" body_len);
-  List.iter body ~f:(fun s -> Writer.write writer s);
-  Writer.flushed writer
-;;
-
-(* One request/response on an established [(reader, writer)]. [`Retry] means the socket
-   looked dead (EOF before/within the response) so the caller may redial once. *)
+(* [`Retry] means the socket looked dead, so the caller may redial once. *)
 let exchange t (reader, writer) ~body ~body_len =
   match%bind
-    Monitor.try_with ~here:[%here] (fun () -> write_request t writer ~body ~body_len)
+    Monitor.try_with ~here:[%here] (fun () ->
+      Http1_client.write_request writer ~header_prefix:t.header_prefix ~body ~body_len)
   with
   | Error _ -> return `Retry
   | Ok () ->
-    (match%bind read_response_head reader with
+    (match%bind Http1_client.read_response_head reader with
      | `Closed -> return `Retry
      | `Bad_status line -> return (`Done (parse_err (sprintf "bad status line: %s" line)))
      | `Chunked_unsupported ->
        return (`Done (parse_err "chunked transfer-encoding not supported"))
      | `No_length -> return (`Done (parse_err "missing Content-Length"))
      | `Ok (status, len) ->
-       (match%bind read_exact reader ~len with
+       (match%bind Http1_client.read_exact reader ~len with
         | None -> return `Retry
         | Some resp_body ->
           if status <> 200
@@ -163,34 +91,25 @@ let exchange t (reader, writer) ~body ~body_len =
                | Error msg -> return (`Done (parse_err msg))))))
 ;;
 
-let dial t = Tcp.connect t.where >>| fun (_sock, r, w) -> r, w
-
-(* Reuse the session's keep-alive socket; redial once if it is stale/closed (idle
-   keep-alive timeout, server restart, …). A request abandoned by [send]'s timeout/exn
-   path carries a stale [epoch] ([current ()] is false); it must not publish into
-   [conn.rw] or close the shared socket, so it just closes any socket it personally dialed
-   and bails. The next [send] cannot begin until the owning [send] returns (Mvar/token
-   discipline in {!Session}), so once superseded the orphan can never reach a live epoch
-   again — there is no later connection for it to clobber. *)
-let do_request t conn ~epoch ~body ~body_len =
+(* Reuses the session's keep-alive socket, redialing once if stale. A request with a
+   stale [epoch] must not publish into [conn.rw] or close the shared socket. *)
+let do_request t (conn : conn) ~epoch ~body ~body_len =
   let current () = conn.epoch = epoch in
-  (* Publish a freshly dialed socket for reuse only if this attempt still owns [conn]; the
-     [current ()] check and the [conn.rw] write are adjacent with no intervening bind —
-     that synchronicity is the epoch-fence invariant. *)
+  (* The [current ()] check and the [conn.rw] write must stay adjacent with no bind. *)
   let publish_or_abandon rw =
     if current ()
     then (
       conn.rw <- Some rw;
       return (`Use rw))
     else (
-      let%bind () = close_rw rw in
+      let%bind () = Http1_client.close_rw rw in
       return `Abandoned)
   in
   let acquire () =
     match conn.rw with
     | Some rw -> return (`Use rw)
     | None ->
-      let%bind rw = dial t in
+      let%bind rw = Http1_client.dial t.where in
       publish_or_abandon rw
   in
   let redial () =
@@ -198,7 +117,7 @@ let do_request t conn ~epoch ~body ~body_len =
     then return `Abandoned
     else (
       let%bind () = close_conn conn in
-      let%bind rw = dial t in
+      let%bind rw = Http1_client.dial t.where in
       publish_or_abandon rw)
   in
   match%bind acquire () with
@@ -217,7 +136,7 @@ let do_request t conn ~epoch ~body ~body_len =
              return (connection_reset "inference connection failed after redial"))))
 ;;
 
-let send t ~conn ~body ~body_len =
+let send t ~(conn : conn) ~body ~body_len =
   let epoch = conn.epoch in
   let abandon kind message =
     conn.epoch <- conn.epoch + 1;

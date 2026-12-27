@@ -17,7 +17,6 @@ PartialMessage partial_from(const InferResponse& infer, const PartialContext& ct
         .cpu_passes = ctx.cpu_passes,
         .model_delay_ms = ctx.model_delay_ms,
         .flush_lateness_ms = ctx.flush_lateness_ms,
-        // inflight_model_jobs left at its in-class default of 0.
     };
 }
 

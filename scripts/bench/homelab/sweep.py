@@ -50,6 +50,7 @@ GATEWAYS = {
     "cpp23UWebsockets": ("stt-cpp23-uwebsockets-gateway", 1500, 3800),
     "rust": ("stt-rust-axum-gateway", 3000, 3250),
     "ocamlOxcamlEpoll": ("stt-ocaml-oxcaml-epoll-gateway", 9200, 2800),
+    "ocamlEpoll": ("stt-ocaml-epoll-gateway", 9300, 4800),
     "javaHelidonNima": ("stt-java-helidon-nima-gateway", 5000, 2400),
     "typescriptBun": ("stt-typescript-bun-gateway", 7000, 2200),
     "goNethttp": ("stt-go-nethttp-gateway", 6000, 2400),
@@ -79,7 +80,110 @@ GATEWAYS_2V = {
     "pythonFt315-2vcpu": ("stt-python-fastapi-ft315-gateway", 8000, 1500, "pythonFt315",
                           _CPU2 + ["env.WORKER_THREADS=2", "env.GRANIAN_LOOPS=2", "env.GRANIAN_LOOP_KIND=uvloop"]),
 }
-ALL = {**GATEWAYS, **GATEWAYS_2V}
+# 4-vCPU shapes for the Amdahl sample (docs/research/LOG.md): the 2-vCPU rule
+# extended, on one hyperthread of each of the first four P-cores. Needs
+# --placement values-colocated-4vcpu.yaml and --loadgen-cpuset 8-15.
+_CPU4 = ["resources.requests.cpu=4", "resources.limits.cpu=4", "cpuAffinity=0\\,2\\,4\\,6"]
+_PY4 = _CPU4 + ["env.WORKER_THREADS=4", "env.GRANIAN_LOOPS=4", "env.GRANIAN_LOOP_KIND=uvloop"]
+GATEWAYS_4V = {
+    "elixir-4vcpu": ("stt-elixir-phoenix-gateway", 4000, 4100, "elixir", _CPU4 + ["env.WORKER_THREADS=4"]),
+    "goNethttp-4vcpu": ("stt-go-nethttp-gateway", 6000, 5400, "goNethttp", _CPU4 + ["env.GOMAXPROCS=4"]),
+    "pythonFt315-4vcpu": ("stt-python-fastapi-ft315-gateway", 8000, 3900, "pythonFt315", _PY4),
+    # On the GIL build Granian's workers are processes.
+    "pythonGil315-4vcpu": ("stt-python-fastapi-gil315-gateway", 8000, 3400, "pythonGil315",
+                           _CPU4 + ["env.WORKER_THREADS=4", "env.GRANIAN_LOOPS=4"]),
+    "scalaPekko-4vcpu": ("stt-scala-pekko-gateway", 2500, 2700, "scalaPekko", _CPU4 + ["env.WORKER_THREADS=4"]),
+    "javaHelidonNima-4vcpu": ("stt-java-helidon-nima-gateway", 5000, 8600, "javaHelidonNima",
+                              _CPU4 + ["env.WORKER_THREADS=4"]),
+    # The launcher now defaults to one Granian runtime thread per worker; this is
+    # the earlier shape (one per vCPU per worker, 4 x 4 = 16 Rust I/O threads).
+    "pythonFt315Rt4-4vcpu": ("stt-python-fastapi-ft315-gateway", 8000, 4300, "pythonFt315",
+                             _PY4 + ["env.GRANIAN_RUNTIME_THREADS=4"]),
+}
+# One-setting A/B variants of a 1-vCPU shape (docs/research/LOG.md, 2026-12-17).
+_ASYNC_CFG = "env.ASYNC_CONFIG=((max_num_jobs_per_priority_per_cycle 100000)(epoll_max_ready_events 1024))"
+GATEWAYS_AB = {
+    "rustClients16": ("stt-rust-axum-gateway", 3000, 5300, "rust", ["env.INFERENCE_HTTP_CLIENTS=16"]),
+    "rustClients4": ("stt-rust-axum-gateway", 3000, 6000, "rust", ["env.INFERENCE_HTTP_CLIENTS=4"]),
+    "rustClients64": ("stt-rust-axum-gateway", 3000, 7400, "rust", ["env.INFERENCE_HTTP_CLIENTS=64"]),
+    # Only meaningful on image tag lean-tokio, where SESSION_LOOP selected the loop.
+    "rustLean16": (
+        "stt-rust-axum-gateway", 3000, 7000, "rust",
+        ["env.INFERENCE_HTTP_CLIENTS=16", "env.SESSION_LOOP=lean"],
+    ),
+    "rustClients16-2vcpu": (
+        "stt-rust-axum-gateway", 3000, 9500, "rust",
+        _CPU2 + ["env.WORKER_THREADS=2", "env.INFERENCE_HTTP_CLIENTS=16"],
+    ),
+    "rustClients64-2vcpu": (
+        "stt-rust-axum-gateway", 3000, 11000, "rust",
+        _CPU2 + ["env.WORKER_THREADS=2", "env.INFERENCE_HTTP_CLIENTS=64"],
+    ),
+    "ocamlOxcamlAsyncCfg": ("stt-ocaml-oxcaml-gateway", 9000, 2600, "ocamlOxcaml", [_ASYNC_CFG]),
+    "ocamlWebsocketAsyncCfg": ("stt-ocaml-websocket-async-gateway", 9100, 2600, "ocamlWebsocketAsync",
+                               [_ASYNC_CFG]),
+}
+
+
+def _variant(base, extra):
+    svc, port, prior = GATEWAYS[base][:3]
+    return (svc, port, prior, base, extra)
+
+
+# One-setting checks of the inference connection count (all four multiplex HTTP/2).
+GATEWAYS_AB.update({
+    "elixirPool16": _variant("elixir", ["env.FINCH_POOL_COUNT=16"]),
+    "goClients16": _variant("goNethttp", ["env.INFERENCE_HTTP_CLIENTS=16"]),
+    "cppClients32": _variant("cpp23UWebsockets", ["env.INFERENCE_HTTP_CLIENTS=32"]),
+    "cppClients512": _variant("cpp23UWebsockets", ["env.INFERENCE_HTTP_CLIENTS=512"]),
+    "javaClients16": _variant("javaHelidonNima", ["env.INFERENCE_HTTP_CLIENTS=16"]),
+    # Java stall diagnosis (LOG 2026-12-18 05:10): same heap, one thing changed each.
+    "javaDnsTtl": _variant("javaHelidonNima", [
+        "env.JAVA_OPTS=-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m"
+        " -XX:+ExitOnOutOfMemoryError -Xlog:gc:stdout -Dsun.net.inetaddr.ttl=-1"]),
+    "javaSerial": _variant("javaHelidonNima", [
+        "env.JAVA_OPTS=-XX:+UseSerialGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch"
+        " -XX:MaxDirectMemorySize=128m -XX:+ExitOnOutOfMemoryError -Xlog:gc:stdout"]),
+    # One carrier thread starving timer wake-ups? (LOG 2026-12-18 05:20)
+    "javaCarriers2": _variant("javaHelidonNima", [
+        "env.JAVA_OPTS=-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m"
+        " -XX:+ExitOnOutOfMemoryError -Xlog:gc:stdout -Djdk.virtualThreadScheduler.parallelism=2"]),
+    "javaPollerMode1": _variant("javaHelidonNima", [
+        "env.JAVA_OPTS=-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m"
+        " -XX:+ExitOnOutOfMemoryError -Xlog:gc:stdout -Djdk.pollerMode=1"]),
+    # More carriers than cores, so the kernel time-slices them (LOG 2026-12-18 06:06).
+    "javaCarriers4-2vcpu": (
+        "stt-java-helidon-nima-2vcpu-gateway", 5000, 6000, "javaHelidonNima2cpu",
+        ["env.JAVA_OPTS=-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m"
+         " -XX:+ExitOnOutOfMemoryError -Xlog:gc:stdout -Djdk.virtualThreadScheduler.parallelism=4"],
+    ),
+    # 4 vCPU at the settings published for 1 and 2 vCPU (LOG 2026-12-18 06:58).
+    "javaCarriers8-4vcpu": (
+        "stt-java-helidon-nima-gateway", 5000, 11000, "javaHelidonNima",
+        [*_CPU4, "env.WORKER_THREADS=4",
+         "env.JAVA_OPTS=-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m"
+         " -XX:+ExitOnOutOfMemoryError -Xlog:gc:stdout -Djdk.virtualThreadScheduler.parallelism=8"],
+    ),
+    "goClients16-4vcpu": (
+        "stt-go-nethttp-gateway", 6000, 8000, "goNethttp",
+        [*_CPU4, "env.GOMAXPROCS=4", "env.INFERENCE_HTTP_CLIENTS=16"],
+    ),
+    "goClients16-2vcpu": (
+        "stt-go-nethttp-2vcpu-gateway", 6000, 9000, "goNethttp2cpu",
+        ["env.INFERENCE_HTTP_CLIENTS=16"],
+    ),
+})
+
+ALL = {**GATEWAYS, **GATEWAYS_2V, **GATEWAYS_4V, **GATEWAYS_AB}
+
+
+def key_label(key):
+    """Attempt label for a gateway key: the key, with -1vcpu when it names no shape.
+
+    >>> key_label("rust"), key_label("rust-2vcpu"), key_label("pythonFt315Rt4-4vcpu")
+    ('rust-1vcpu', 'rust-2vcpu', 'pythonft315rt4-4vcpu')
+    """
+    return (key if re.search(r"-\d+vcpu$", key) else f"{key}-1vcpu").lower()
 
 
 def sh(args, **kw):
@@ -229,7 +333,7 @@ class Sweep:
 
     # ---- one point ---------------------------------------------------------
     def point_once(self, key, svc, port, n, fh):
-        label = (key if key.endswith("-2vcpu") else f"{key}-1vcpu").lower()
+        label = key_label(key)
         env = dict(os.environ, SVC=svc, PORT=str(port), LABEL=label, CTX=CTX, NS=NS,
                    LOADGEN_IMG=f"ghcr.io/cezarc1/websocket-stt-bench/loadgen:{self.a.loadgen_tag or self.a.image_tag}",
                    LOADGEN_NODE=NODE, RESULTS_DIR=str(self.out), VERIFY_EVERY=str(self.a.verify_every),

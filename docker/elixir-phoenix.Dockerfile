@@ -16,6 +16,7 @@ RUN elixir -e 'unless System.version() == "1.19.5", do: raise("bad elixir"); otp
 
 COPY services/elixir-phoenix/config ./config
 COPY services/elixir-phoenix/lib ./lib
+COPY services/elixir-phoenix/rel ./rel
 
 RUN mix compile \
   && mix release stt_gateway \

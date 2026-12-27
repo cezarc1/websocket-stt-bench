@@ -1,28 +1,12 @@
 open! Core
 open! Async
 
-type close_action =
-  | Continue
-  | Close of
-      { code : int
-      ; reason : string
-      }
-
-(* [payload] is the [Websocket_frame] string verbatim — no Bigstring conversion on the 50
-   fps/session receive path. At flush the frame strings are written straight to the
-   inference socket (no concat buffer). *)
-type frame =
-  { seq : int
-  ; payload : string
-  ; received_at : Time_ns.t
-  }
-
 type t =
   { config : Config.t
   ; inference : Inference.t
   ; inf_conn : Inference.conn
   ; outbound : string Pipe.Writer.t
-  ; buffer : frame Queue.t
+  ; buffer : Frame_buffer.t
   ; mutable seq : int
   }
 
@@ -31,61 +15,27 @@ let create ~config ~inference ~outbound =
   ; inference
   ; inf_conn = Inference.create_conn ()
   ; outbound
-  ; buffer = Queue.create ()
+  ; buffer = Frame_buffer.create ()
   ; seq = 0
   }
 ;;
 
-let on_binary (t : t) (payload : string) =
-  if String.length payload <> Protocol.frame_bytes
-  then
-    Close { code = 1003; reason = sprintf "frame must be %d bytes" Protocol.frame_bytes }
+let close_unsupported_data = 1003
+
+let on_binary (t : t) buf ~pos ~len ~mask_pos =
+  if len <> Protocol.frame_bytes
+  then close_unsupported_data
   else (
     t.seq <- t.seq + 1;
-    Queue.enqueue t.buffer { seq = t.seq; payload; received_at = Time_ns.now () };
-    Continue)
-;;
-
-type drained =
-  { body : string list (* frame payloads, oldest-first *)
-  ; body_len : int
-  ; frame_count : int
-  ; oldest_seq : int
-  ; newest_seq : int
-  ; oldest_received_at : Time_ns.t
-  ; newest_received_at : Time_ns.t
-  }
-
-(* One pass over the buffer instead of to_list + map + fold + last_exn + length: this is
-   the measured CPU-bound hot path (~2k flushes/s on the single Async domain). Frames
-   enqueue in receive order, so the first folded frame is oldest and the last is newest. *)
-let drain t : drained option =
-  match Queue.peek t.buffer with
-  | None -> None
-  | Some first ->
-    let acc =
-      Queue.fold
-        t.buffer
-        ~init:
-          { body = []
-          ; body_len = 0
-          ; frame_count = 0
-          ; oldest_seq = first.seq
-          ; newest_seq = first.seq
-          ; oldest_received_at = first.received_at
-          ; newest_received_at = first.received_at
-          }
-        ~f:(fun acc f ->
-          { acc with
-            body = f.payload :: acc.body
-          ; body_len = acc.body_len + String.length f.payload
-          ; frame_count = acc.frame_count + 1
-          ; newest_seq = f.seq
-          ; newest_received_at = f.received_at
-          })
-    in
-    Queue.clear t.buffer;
-    Some { acc with body = List.rev acc.body }
+    Frame_buffer.push
+      t.buffer
+      ~seq:t.seq
+      ~received_at:(Time_ns.now ())
+      buf
+      ~pos
+      ~len
+      ~mask_pos;
+    0)
 ;;
 
 let build_partial
@@ -128,10 +78,8 @@ let build_error
       ~inference_elapsed_ms
   : Protocol.Error.t
   =
-  (* Mirrors Rust/Go: a parse error is a deterministic client/config bug — never retry.
-     timeout / connection_reset / 429 are transient. [Inference] lumps every non-200,
-     non-429 status into [Http_5xx], so the actual status is consulted there to keep a
-     deterministic 4xx (≠429) non-retryable, exactly as before this was a sum type. *)
+  (* Parse errors are deterministic and never retried. [Inference] lumps non-200, non-429
+     statuses into [Http_5xx], so the status decides retryability there. *)
   let retryable =
     match err.kind with
     | Protocol.Error_kind.Parse_error -> false
@@ -154,7 +102,7 @@ let build_error
   ; flush_lateness_ms
   ; inference_elapsed_ms = Some inference_elapsed_ms
   ; inflight_gateway_batches = 1
-  ; gateway_buffer_frames = Queue.length t.buffer
+  ; gateway_buffer_frames = Frame_buffer.length t.buffer
   ; inference_status = err.status
   ; retryable
   }
@@ -180,7 +128,7 @@ let perform_flush t ~expected_at =
   let flush_lateness_ms =
     Float.max 0.0 (Time_ns.diff now expected_at |> Time_ns.Span.to_ms)
   in
-  match drain t with
+  match Frame_buffer.drain t.buffer with
   | None -> return ()
   | Some d ->
     let emit s =
@@ -238,11 +186,8 @@ let run_flush_loop t =
         let delta = Time_ns.diff expected_at now in
         if Time_ns.Span.( < ) delta Time_ns.Span.zero then Time_ns.Span.zero else delta
       in
-      (* Also wake on close, so a torn-down session releases its inference connection
-         promptly instead of lagging up to one flush interval. *)
       let%bind () = Deferred.any_unit [ Clock_ns.after wait; Pipe.closed t.outbound ] in
-      (* Re-check after the sleep: a session closed mid-wait must not POST its leftover
-         buffer to the inference server for a result nobody will receive. *)
+      (* Re-check after the sleep: a session closed mid-wait must not POST its leftover buffer. *)
       if Pipe.is_closed t.outbound
       then Inference.close_conn t.inf_conn
       else (

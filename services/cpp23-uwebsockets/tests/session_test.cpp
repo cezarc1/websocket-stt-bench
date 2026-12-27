@@ -1,5 +1,4 @@
-// cert-err33-c: on macOS arm64 doctest's CHECK expands DOCTEST_BREAK_INTO_DEBUGGER
-// to an unchecked `raise(SIGTRAP)`; the hit is in the macro, not in this file.
+// doctest's CHECK trips cert-err33-c on macOS arm64 (macro expansion).
 // NOLINTBEGIN(cert-err33-c)
 #include "doctest/doctest.h"
 
@@ -71,11 +70,11 @@ TEST_CASE("second flush while inflight is a no-op") {
     fx.session->on_flush_tick(now + 1000ms);
     CHECK(fx.inference.requests.size() == 1);
     CHECK(fx.session->buffer_size() == 1);
+    const auto& inflight_body = fx.inference.requests.front().body;
+    REQUIRE(inflight_body.size() == stt::FRAME_BYTES);
+    CHECK(inflight_body.back() == std::byte{0x01});
 }
 
-// Frames that arrive while a request is in flight are never trimmed: the next
-// flush covers exactly `prev_newest+1..=newest`, every frame once, in order
-// (the harness's continuity + exact-stub checks).
 TEST_CASE("backlog behind an inflight request is flushed whole and in order") {
     SessionFixture fx;
 
@@ -86,14 +85,13 @@ TEST_CASE("backlog behind an inflight request is flushed whole and in order") {
     fx.session->on_flush_tick(now);
     REQUIRE(fx.inference.requests.size() == 1);
 
-    // Several seconds of audio pile up while inference is slow.
     constexpr std::size_t backlog = 400;
     for (std::size_t i = 1; i <= backlog; ++i) {
         fx.session->on_binary(as_span(frame_of(static_cast<unsigned char>(i))));
     }
     CHECK(fx.session->buffer_size() == backlog);
     now += 1000ms;
-    fx.session->on_flush_tick(now);  // still in flight: no-op
+    fx.session->on_flush_tick(now);
     CHECK(fx.inference.requests.size() == 1);
 
     fx.inference.requests.front().complete(stt::InferResponse{.transcript = "a"});
@@ -114,7 +112,6 @@ TEST_CASE("backlog behind an inflight request is flushed whole and in order") {
     CHECK(fx.sink.sent[1].contains(R"("oldest_frame_seq":2,"newest_frame_seq":401,"frames":400,)"));
 }
 
-// Error frames consume their batch; the next partial starts right after it.
 TEST_CASE("error frame range tiles with the following partial") {
     SessionFixture fx;
 
@@ -170,8 +167,7 @@ TEST_CASE("binary frame sizes 0/10/639/641 close with 1003") {
     }
 }
 
-// The conformance harness sends a 64 KiB binary frame; it must get the app's
-// 1003, which requires uWS to admit it (MAX_WS_MESSAGE_BYTES) first.
+// An oversized frame must reach on_binary and get 1003 (needs MAX_WS_MESSAGE_BYTES).
 TEST_CASE("oversized 64 KiB binary frame closes with 1003") {
     static_assert(stt::MAX_WS_MESSAGE_BYTES >= 65536UZ);
     const SessionFixture fx;
@@ -201,12 +197,20 @@ TEST_CASE("body buffer capacity is reused across flushes") {
         .retryable = true,
     }));
 
+    // Frames arriving while A is in flight go to a second buffer B; A comes back as the spare.
     now += 1000ms;
     fx.session->on_binary(as_span(frame_of(0x02)));
     fx.session->on_flush_tick(now);
     REQUIRE(fx.inference.requests.size() == 2);
-    // Same allocation: the first body came back with the completion.
+    CHECK(fx.inference.requests.back().body.data() != first);
+    fx.inference.requests.back().complete(stt::InferResponse{.transcript = "a"});
+
+    now += 1000ms;
+    fx.session->on_binary(as_span(frame_of(0x03)));
+    fx.session->on_flush_tick(now);
+    REQUIRE(fx.inference.requests.size() == 3);
     CHECK(fx.inference.requests.back().body.data() == first);
+    CHECK(fx.inference.requests.back().body.size() == stt::FRAME_BYTES);
 }
 
 TEST_CASE("inference failure surfaces as an error envelope on the wire") {

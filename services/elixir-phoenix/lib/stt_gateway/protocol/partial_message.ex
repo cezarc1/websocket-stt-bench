@@ -3,24 +3,7 @@ defmodule SttGateway.Protocol.PartialMessage do
 
   @partial_type "partial"
 
-  @derive {JSON.Encoder,
-           only: [
-             :type,
-             :oldest_frame_seq,
-             :newest_frame_seq,
-             :frames,
-             :rms,
-             :zero_crossings,
-             :checksum,
-             :samples,
-             :transcript,
-             :audio_bytes,
-             :cpu_passes,
-             :model_delay_ms,
-             :flush_lateness_ms,
-             :inflight_model_jobs
-           ]}
-  defstruct [
+  @fields [
     :type,
     :oldest_frame_seq,
     :newest_frame_seq,
@@ -36,6 +19,9 @@ defmodule SttGateway.Protocol.PartialMessage do
     :flush_lateness_ms,
     :inflight_model_jobs
   ]
+
+  @derive {JSON.Encoder, only: @fields}
+  defstruct @fields
 
   @type t :: %__MODULE__{
           type: String.t(),
@@ -92,7 +78,4 @@ defmodule SttGateway.Protocol.PartialMessage do
       inflight_model_jobs: context.inflight_model_jobs
     }
   end
-
-  @spec to_json!(t()) :: binary()
-  def to_json!(%__MODULE__{} = message), do: JSON.encode!(message)
 end

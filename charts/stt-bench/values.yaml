@@ -54,10 +54,18 @@ inference:
   # Deployment update strategy, e.g. {type: Recreate}. Empty = Kubernetes default.
   strategy: {}
   image: inference-server
+  # Tag for the inference image only. Empty = images.tag.
+  imageTag: ""
   replicas: 1
   # Host CPU list to pin the server to with taskset (e.g. "12-15"). Empty = unpinned.
   cpuAffinity: ""
   port: 9000
+  # Admin listener of the harness-v2 simulator (POST /admin/epoch,
+  # GET /admin/ledger, GET /admin/status). Declared on the pod only, never on
+  # the Service: every replica has its own ledger, so the runner talks to each
+  # pod through the API server's pod proxy. Images older than harness v2
+  # ignore ADMIN_PORT. Set to null to leave the port undeclared.
+  adminPort: 9001
   env:
     WORKER_THREADS: "6"
     CPU_PASSES: "4"
@@ -200,7 +208,7 @@ gateways:
     replicas: 0
     port: 7000
     env:
-      BUN_CONFIG_MAX_HTTP_REQUESTS: "4096"
+      INFERENCE_HTTP_CLIENTS: "32"
     resources:
       requests:
         cpu: "1"
@@ -216,12 +224,12 @@ gateways:
     port: 5000
     env:
       WORKER_THREADS: "1"
-      INFERENCE_HTTP_CLIENTS: "4"
+      INFERENCE_HTTP_CLIENTS: "64"
       # Production / load-test JVM flags — no pin diagnostics (overhead).
       # JEP 491 (JDK 24) removes synchronized-induced pinning. For dev pin
       # investigation use JFR's jdk.VirtualThreadPinned event (recipe in
       # docker/java-helidon-nima.Dockerfile); -Djdk.tracePinnedThreads is gone.
-      JAVA_OPTS: "-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m -XX:+ExitOnOutOfMemoryError"
+      JAVA_OPTS: "-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m -XX:+ExitOnOutOfMemoryError -Xlog:gc*=info:stdout:uptime,level,tags"
     resources:
       requests:
         cpu: "1"
@@ -237,8 +245,8 @@ gateways:
     port: 5000
     env:
       WORKER_THREADS: "2"
-      INFERENCE_HTTP_CLIENTS: "4"
-      JAVA_OPTS: "-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m -XX:+ExitOnOutOfMemoryError"
+      INFERENCE_HTTP_CLIENTS: "64"
+      JAVA_OPTS: "-XX:+UseZGC -Xms3g -Xmx3g -XX:+AlwaysPreTouch -XX:MaxDirectMemorySize=128m -XX:+ExitOnOutOfMemoryError -Xlog:gc*=info:stdout:uptime,level,tags"
     resources:
       requests:
         cpu: "2"
@@ -336,7 +344,23 @@ gateways:
     port: 9200
     env:
       WORKER_THREADS: "1"
-      INFERENCE_HTTP_CLIENTS: "1024"
+      INFERENCE_HTTP_CLIENTS: "2048"
+    resources:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+      limits:
+        cpu: "1"
+        memory: 4Gi
+  ocamlEpoll:
+    enabled: true
+    name: stt-ocaml-epoll-gateway
+    image: ocaml-epoll
+    replicas: 0
+    port: 9300
+    env:
+      WORKER_THREADS: "1"
+      INFERENCE_HTTP_CLIENTS: "2048"
     resources:
       requests:
         cpu: "1"

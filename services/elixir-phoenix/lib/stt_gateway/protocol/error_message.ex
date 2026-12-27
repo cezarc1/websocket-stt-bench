@@ -3,46 +3,9 @@ defmodule SttGateway.Protocol.ErrorMessage do
 
   @error_type "error"
 
-  # Variants other than :inference_request / :inference_response_parse are
-  # forward-looking — current code only emits errors at those two stages — but
-  # they're kept in the wire-shared schema so the shape is stable across the
-  # three runtimes.
-  @type stage ::
-          :websocket_receive
-          | :batch_flush
-          | :inference_request
-          | :inference_response_parse
-          | :websocket_send
+  alias SttGateway.ErrorTypes
 
-  @type kind ::
-          :timeout
-          | :pool_timeout
-          | :http_5xx
-          | :http_429
-          | :connection_reset
-          | :parse_error
-          | :send_error
-
-  @derive {JSON.Encoder,
-           only: [
-             :type,
-             :stage,
-             :kind,
-             :message,
-             :oldest_frame_seq,
-             :newest_frame_seq,
-             :frames,
-             :audio_bytes,
-             :oldest_age_ms,
-             :newest_age_ms,
-             :flush_lateness_ms,
-             :inference_elapsed_ms,
-             :inflight_gateway_batches,
-             :gateway_buffer_frames,
-             :inference_status,
-             :retryable
-           ]}
-  defstruct [
+  @fields [
     :type,
     :stage,
     :kind,
@@ -60,6 +23,9 @@ defmodule SttGateway.Protocol.ErrorMessage do
     :inference_status,
     :retryable
   ]
+
+  @derive {JSON.Encoder, only: @fields}
+  defstruct @fields
 
   @type t :: %__MODULE__{
           type: String.t(),
@@ -81,8 +47,8 @@ defmodule SttGateway.Protocol.ErrorMessage do
         }
 
   @type fields :: %{
-          stage: stage(),
-          kind: kind(),
+          stage: ErrorTypes.stage(),
+          kind: ErrorTypes.kind(),
           message: String.t(),
           oldest_frame_seq: non_neg_integer(),
           newest_frame_seq: non_neg_integer(),
@@ -119,7 +85,4 @@ defmodule SttGateway.Protocol.ErrorMessage do
       retryable: fields.retryable
     }
   end
-
-  @spec to_json!(t()) :: binary()
-  def to_json!(%__MODULE__{} = message), do: JSON.encode!(message)
 end

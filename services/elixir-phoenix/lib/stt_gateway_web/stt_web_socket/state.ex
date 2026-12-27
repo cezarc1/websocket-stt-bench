@@ -1,14 +1,12 @@
 defmodule SttGatewayWeb.SttWebSocket.State do
   @moduledoc false
 
-  @type frame :: {non_neg_integer(), binary(), integer()}
-
   @type t :: %__MODULE__{
           seq: non_neg_integer(),
-          buffer: [frame()],
-          # length(buffer), kept so the per-frame backlog check is O(1).
+          pcm: binary(),
           buffered: non_neg_integer(),
-          # See SttGatewayWeb.SttWebSocket.max_buffered_frames/3.
+          oldest_at_us: integer() | nil,
+          newest_at_us: integer() | nil,
           max_buffered_frames: pos_integer(),
           cpu_passes: non_neg_integer(),
           model_delay_ms: non_neg_integer(),
@@ -16,13 +14,15 @@ defmodule SttGatewayWeb.SttWebSocket.State do
           flush_phase_jitter_ms: non_neg_integer(),
           next_due_us: integer() | nil,
           busy?: boolean(),
-          inference_url: String.t(),
+          infer_request: Finch.Request.t() | nil,
           finch_name: atom()
         }
 
   defstruct seq: 0,
-            buffer: [],
+            pcm: <<>>,
             buffered: 0,
+            oldest_at_us: nil,
+            newest_at_us: nil,
             max_buffered_frames: 300,
             cpu_passes: 0,
             model_delay_ms: 0,
@@ -30,6 +30,6 @@ defmodule SttGatewayWeb.SttWebSocket.State do
             flush_phase_jitter_ms: 0,
             next_due_us: nil,
             busy?: false,
-            inference_url: "",
+            infer_request: nil,
             finch_name: nil
 end

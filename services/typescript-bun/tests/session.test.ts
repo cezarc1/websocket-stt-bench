@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import { InferenceError, type InferenceRunner } from "../src/inference.ts";
-import { BoundedOutbox, SttSession, type SocketLike } from "../src/session.ts";
+import { BoundedOutbox } from "../src/outbox.ts";
+import { SttSession, type SocketLike } from "../src/session.ts";
 import {
   DEFAULT_FLUSH_INTERVAL_MS,
   DEFAULT_INFERENCE_TIMEOUT_MS,
@@ -110,7 +111,7 @@ describe("SttSession", () => {
     session.handleMessage('{"type":"start"}');
     session.handleMessage(frame(1));
     session.handleMessage(frame(2));
-    await session.flushOnceForTest(2.34567);
+    await session.flush(2.34567);
 
     expect(socket.sent).toHaveLength(1);
     expect(JSON.parse(socket.sent[0])).toMatchObject({
@@ -134,10 +135,10 @@ describe("SttSession", () => {
 
     session.handleMessage('{"type":"start"}');
     session.handleMessage(frame(1));
-    const firstFlush = session.flushOnceForTest(0);
+    const firstFlush = session.flush(0);
     session.handleMessage(frame(2));
 
-    await session.flushOnceForTest(0);
+    await session.flush(0);
     expect(session.bufferedFramesForTest()).toBe(1);
     expect(socket.sent).toHaveLength(0);
 
@@ -165,14 +166,12 @@ describe("SttSession", () => {
 
     session.handleMessage('{"type":"start"}');
     session.handleMessage(frame(0));
-    // The single in-flight request never completes, so every later flush is
-    // skipped and frames pile up.
-    const stalled = session.flushOnceForTest(0);
+    const stalled = session.flush(0);
     const cap = session.maxBufferedFramesForTest();
     for (let i = 0; i < cap; i += 1) {
       session.handleMessage(frame(1));
     }
-    await session.flushOnceForTest(0);
+    await session.flush(0);
     expect(session.bufferedFramesForTest()).toBe(cap);
     expect(socket.closes).toHaveLength(0);
 
@@ -180,7 +179,6 @@ describe("SttSession", () => {
     expect(socket.closes).toEqual([
       { code: 1013, reason: "gateway overloaded: frame backlog limit exceeded" },
     ]);
-    // Closed sessions ignore further input instead of growing again.
     session.handleMessage(frame(3));
     expect(socket.closes).toHaveLength(1);
 
@@ -197,9 +195,7 @@ describe("SttSession", () => {
       flushPhaseJitterMs: 0,
       inferenceTimeoutMs: 2000,
     };
-    // (2 s timeout + 1 s until the next tick) = 150 frames, doubled.
     expect(maxBufferedFrames(base)).toBe(300);
-    // The phase jitter only delays the first flush, when nothing is in flight.
     expect(maxBufferedFrames({ ...base, flushPhaseJitterMs: 1000 })).toBe(300);
     expect(maxBufferedFrames({ ...base, flushPhaseJitterMs: 5000 })).toBe(600);
     expect(maxBufferedFrames({ ...base, inferenceTimeoutMs: 5000 })).toBe(600);
@@ -209,19 +205,16 @@ describe("SttSession", () => {
     const socket = new FakeSocket();
     let gate = deferred<Awaited<ReturnType<InferenceRunner>>>();
     const session = new SttSession(socket, { inference: () => gate.promise, timers: false });
-    // Frames that arrive while one request runs for the whole timeout, plus
-    // one interval until the next tick picks them up.
     const framesPerCycle = (DEFAULT_INFERENCE_TIMEOUT_MS + DEFAULT_FLUSH_INTERVAL_MS) / 20;
 
     session.handleMessage('{"type":"start"}');
     session.handleMessage(frame(0));
     for (let cycle = 0; cycle < 10; cycle += 1) {
-      const pending = session.flushOnceForTest(0);
+      const pending = session.flush(0);
       for (let i = 0; i < framesPerCycle; i += 1) {
         session.handleMessage(frame(cycle));
       }
       gate.resolve(prediction(FRAME_BYTES));
-      // Sequential by design: one in-flight request per session.
       // biome-ignore lint/performance/noAwaitInLoops: one request at a time
       await pending; // oxlint-disable-line no-await-in-loop
       gate = deferred();
@@ -239,14 +232,12 @@ describe("SttSession", () => {
     });
 
     session.handleMessage('{"type":"start"}');
-    // 60 s of audio, flushed once per 50 frames (one 1000 ms interval).
     for (let second = 0; second < 60; second += 1) {
       for (let i = 0; i < 50; i += 1) {
         session.handleMessage(frame(second));
       }
-      // Sequential by design: each flush must finish before the next interval.
       // biome-ignore lint/performance/noAwaitInLoops: one flush per interval
-      await session.flushOnceForTest(0); // oxlint-disable-line no-await-in-loop
+      await session.flush(0); // oxlint-disable-line no-await-in-loop
     }
 
     expect(socket.closes).toHaveLength(0);
@@ -268,7 +259,7 @@ describe("SttSession", () => {
 
     session.handleMessage('{"type":"start"}');
     session.handleMessage(frame(1));
-    await session.flushOnceForTest(0);
+    await session.flush(0);
 
     expect(socket.sent).toHaveLength(1);
     expect(JSON.parse(socket.sent[0])).toMatchObject({
@@ -310,7 +301,7 @@ describe("SttSession", () => {
     session.handleMessage('{"type":"start"}');
     session.handleMessage(frame(1));
     session.handleMessage(new Uint8Array(size));
-    await session.flushOnceForTest(0);
+    await session.flush(0);
 
     expect(socket.closes).toEqual([{ code: 1003, reason: "expected 640 byte PCM frame" }]);
     expect(socket.sent).toHaveLength(0);
@@ -338,7 +329,7 @@ describe("SttSession", () => {
         session.handleMessage(frame(fill));
       }
       // biome-ignore lint/performance/noAwaitInLoops: each flush must finish before the next batch
-      await session.flushOnceForTest(0); // oxlint-disable-line no-await-in-loop
+      await session.flush(0); // oxlint-disable-line no-await-in-loop
     }
 
     const messages = socket.sent.map((m) => JSON.parse(m));
@@ -393,27 +384,51 @@ describe("SttSession", () => {
     expect(prevNewest).toBe(20);
   });
 
-  test("aborts inflight inference on close and drops the would-be partial", async () => {
+  test("drops the would-be partial when the session closes mid-request", async () => {
     const socket = new FakeSocket();
     const gate = deferred<Awaited<ReturnType<InferenceRunner>>>();
-    let abortedDuringRun = false;
-    const inference: InferenceRunner = async (_body, _passes, signal) => {
-      signal?.addEventListener("abort", () => {
-        abortedDuringRun = true;
-        gate.reject(new Error("aborted"));
-      });
-      return gate.promise;
-    };
-    const session = new SttSession(socket, { inference, timers: false });
+    const session = new SttSession(socket, { inference: () => gate.promise, timers: false });
 
     session.handleMessage('{"type":"start"}');
     session.handleMessage(frame(1));
-    const flush = session.flushOnceForTest(0);
+    const flush = session.flush(0);
     session.close();
+    gate.resolve(prediction(FRAME_BYTES));
 
     await flush;
-    expect(abortedDuringRun).toBe(true);
     expect(socket.sent).toHaveLength(0);
+  });
+
+  test("a late flush carries every buffered frame, in order, past the one-interval buffer", async () => {
+    const socket = new FakeSocket();
+    const bodies: Uint8Array[] = [];
+    const session = new SttSession(socket, {
+      inference: (body) => {
+        bodies.push(body);
+        return Promise.resolve(prediction(body.byteLength));
+      },
+      timers: false,
+    });
+
+    session.handleMessage('{"type":"start"}');
+    for (let i = 1; i <= 175; i++) {
+      session.handleMessage(frame(i));
+    }
+    await session.flush(0);
+    session.handleMessage(frame(176));
+    await session.flush(0);
+
+    const [late, next] = bodies;
+    expect(late?.byteLength).toBe(175 * FRAME_BYTES);
+    for (let i = 0; i < 175; i++) {
+      expect(late?.subarray(i * FRAME_BYTES, (i + 1) * FRAME_BYTES).every((b) => b === i + 1)).toBe(
+        true,
+      );
+    }
+    expect(next?.byteLength).toBe(FRAME_BYTES);
+    expect(next?.[0]).toBe(176);
+    expect(late?.[0]).toBe(1);
+    expect(socket.sent.map((m) => JSON.parse(m).oldest_frame_seq)).toEqual([1, 176]);
   });
 });
 

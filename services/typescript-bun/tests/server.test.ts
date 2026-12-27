@@ -9,6 +9,7 @@ const server = startServer({
   flushIntervalMs: 60_000,
   flushPhaseJitterMs: 0,
   inferenceUrl: "http://127.0.0.1:9",
+  inferenceHttpClients: 1,
   inferenceTimeoutMs: DEFAULT_INFERENCE_TIMEOUT_MS,
   port: 0,
 });
@@ -47,7 +48,6 @@ describe("server frame-size cap", () => {
   });
 
   test("frames above the cap are dropped by Bun, not closed 1003", async () => {
-    // Documents the limit in server.ts: uWebSockets drops the socket (1006).
     expect(await closeCodeAfterFrame(MAX_PAYLOAD_BYTES + 1)).toBe(1006);
   });
 });

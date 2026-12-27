@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-from __future__ import annotations
-
 import argparse
 import csv
 import json
@@ -8,7 +6,6 @@ import re
 import subprocess
 import time
 from pathlib import Path
-
 
 UNIT_MULTIPLIERS = {
     "B": 1.0,
