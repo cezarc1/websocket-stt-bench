@@ -1,5 +1,5 @@
-"""Generate capacity and concurrency charts for the README, plus code size,
-before/after comparisons and scaling to 4 vCPU for docs/RESULTS.md.
+"""Generate capacity, concurrency and code size charts for the README,
+plus before/after comparisons and scaling to 4 vCPU for docs/RESULTS.md.
 
 Run from the ``analysis/`` dir (the package only resolves there, same as
 the ``analyze-results`` just recipe), and pass an absolute/relative ``--out``
@@ -12,7 +12,7 @@ back to the repo ``docs/`` (the default out path is relative to the cwd):
         --moves-out ../docs/what-moved-the-numbers.png \
         --scaling-out ../docs/scaling-to-4-vcpu.png
 
-The runtime data is hardcoded below — update the ``RUNTIMES`` table when
+The runtime data is hardcoded below — update the version labels and ``RUNTIMES`` when
 benchmark numbers shift or new runtimes are added, then re-run.
 """
 
@@ -29,6 +29,28 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
+# Versions for the December 2026 measurements. Keep this snapshot with the
+# results so a future change to versions.lock.toml cannot relabel an old run.
+RUST = "Rust 1.95.0"
+OCAML = "OCaml 5.4.1"
+OXCAML = "OxCaml 5.2.0+ox"
+GO = "Go 1.26.10"
+JAVA = "Java 25.0.3+9"
+PYTHON = "Python 3.15.2"
+
+RUST_MIO = f"{RUST} / mio"
+RUST_TOKIO = f"{RUST} / Tokio"
+OCAML_ASYNC = f"{OCAML} / Async"
+OXCAML_ASYNC = f"{OXCAML} / Async"
+CPP_UWS = "C++23 / uWebSockets"
+TYPESCRIPT_BUN = "TypeScript 6.0.3 / Bun 1.3.13"
+GO_HTTP = f"{GO} / net/http"
+JAVA_HELIDON = f"{JAVA} / Helidon Níma"
+SCALA_PEKKO = "Scala 3.3.7 / Pekko"
+PYTHON_FT = f"{PYTHON}t free-threaded"
+PYTHON_GIL = f"{PYTHON} GIL"
+ELIXIR_PHOENIX = "Elixir 1.19.5 / Phoenix"
+
 # (name, sessions at 1 vCPU, sessions at 2 vCPU or None, LoC,
 #  label dx_pts, dy_pts, horizontal alignment)
 # 1 vCPU: edges after the 2026-12-17 review fixes, Rust / Tokio after its session
@@ -41,42 +63,41 @@ from matplotlib.patches import Patch
 # `python3 scripts/loc_count.py` (repo root); the rule and the list of excluded
 # infrastructure files are in that script.
 RUNTIMES: list[tuple[str, int, int | None, int, int, int, str]] = [
-    ("Rust / mio", 11400, 12400, 948, -10, -22, "right"),
-    ("OCaml 5.4", 9700, None, 985, 0, 0, "left"),
-    ("OxCaml", 9600, None, 980, -10, 12, "right"),
-    ("C++23 / uWebSockets", 8700, 12600, 1303, -10, -4, "right"),
-    ("Rust / Tokio", 7400, 10800, 617, 10, -14, "left"),
-    ("OxCaml / Async", 6400, None, 1930, 10, -4, "left"),
-    ("TypeScript / Bun", 5900, None, 932, 10, -12, "left"),
-    ("OCaml / Async", 5900, None, 1039, -10, 6, "right"),
-    ("Go / net/http", 5700, 6900, 802, 10, -4, "left"),
-    ("Java / Helidon Nima", 3700, 7200, 1013, -10, 4, "right"),
-    ("Scala / Pekko", 2000, 2800, 846, 10, 2, "left"),
-    ("Python 3.15t free-threaded", 1700, 3000, 597, 10, -4, "left"),
-    ("Python 3.15 GIL", 1700, 3000, 597, 0, 0, "left"),
-    ("Elixir / Phoenix", 1700, 2900, 801, 10, -16, "left"),
+    (RUST_MIO, 11400, 12400, 948, -12, -12, "right"),
+    (OCAML, 9700, None, 985, 0, 0, "left"),
+    (OXCAML, 9600, None, 980, 0, 17, "center"),
+    (CPP_UWS, 8700, 12600, 1303, -10, 0, "right"),
+    (RUST_TOKIO, 7400, 10800, 617, 12, 0, "left"),
+    (OXCAML_ASYNC, 6400, None, 1930, 10, 0, "left"),
+    (TYPESCRIPT_BUN, 5900, None, 932, 10, 0, "left"),
+    (OCAML_ASYNC, 5900, None, 1039, 0, 17, "center"),
+    (GO_HTTP, 5700, 6900, 802, 10, 0, "left"),
+    (JAVA_HELIDON, 3700, 7200, 1013, -10, 0, "right"),
+    (SCALA_PEKKO, 2000, 2800, 846, 10, 2, "left"),
+    (PYTHON_FT, 1700, 3000, 597, 12, 0, "left"),
+    (PYTHON_GIL, 1700, 3000, 597, 0, 0, "left"),
+    (ELIXIR_PHOENIX, 1700, 2900, 801, 10, -6, "left"),
 ]
 # One pass at the edge and a fail one step above; the repeat is queued.
 PASSED_ONCE: set[str] = set()
 # 2-vCPU values that are lower bounds: the load generator's send lag, not the
 # server, ended the measurement (attempts above were INVALID, not FAIL).
-LOWER_BOUND_2VCPU = {"Rust / mio", "C++23 / uWebSockets"}
+LOWER_BOUND_2VCPU = {RUST_MIO, CPP_UWS}
 # False while the 4-vCPU data below predates the images the other sizes were
 # measured on; the scaling chart mixes sizes, so it is then not drawn.
 FOUR_VCPU_IS_CURRENT = True
-# Shown at a deployment setting changed from the server's default, with the
-# edge at the default. No code differs between the two numbers.
+# See docs/RESULTS.md for the settings and measurements at the defaults.
 TUNED = {
-    "Rust / Tokio": ("512 inference connections; 16 shown", 6400),
-    "Go / net/http": ("4 inference connections; 16 shown", 4800),
-    "Java / Helidon Nima": ("one carrier thread per core; two per core shown", 3400),
-    "OxCaml / Async": ("Async's scheduler limits; raised here", 2800),
-    "OCaml / Async": ("same", 2600),
+    RUST_TOKIO,
+    GO_HTTP,
+    JAVA_HELIDON,
+    OXCAML_ASYNC,
+    OCAML_ASYNC,
 }
 
 # Pareto-optimal points: no other runtime has at least as many sessions in at
 # most as many lines, with one of the two strictly better. Highlighted in
-# yellow in the rendered chart.
+# gold in the rendered chart.
 PARETO = {
     name
     for name, sessions, _, loc, *_ in RUNTIMES
@@ -87,10 +108,10 @@ PARETO = {
 
 # Builds that land on the same point (or within one search step, on the same
 # source) share one marker, drawn at the first build's position.
-SCATTER_MERGED: set[str] = {"OCaml 5.4", "Python 3.15 GIL"}
+SCATTER_MERGED: set[str] = {OCAML, PYTHON_GIL}
 SCATTER_LABELS: dict[str, str] = {
-    "OxCaml": "OxCaml and OCaml 5.4",
-    "Python 3.15t free-threaded": "Python 3.15t and 3.15 GIL",
+    OXCAML: f"{OXCAML} and {OCAML}",
+    PYTHON_FT: f"{PYTHON} / FastAPI (both builds)",
 }
 
 RUN_LABEL = "measured 2026-12-17 to 19 on one i9-13900F"
@@ -109,12 +130,12 @@ DEFAULT_MOVES_OUT = Path("docs/what-moved-the-numbers.png")
 #   passed_once  one pass and a fail just above; the search ran out of points
 #   at_least     one pass; above it the load generator ends the measurement
 FOUR_VCPU: dict[str, tuple[int, str]] = {
-    "Elixir / Phoenix": (5200, "confirmed"),
-    "Python 3.15t free-threaded": (4800, "confirmed"),
-    "Go / net/http": (12500, "at_least"),
-    "Java / Helidon Nima": (11000, "confirmed"),
-    "Python 3.15 GIL": (5200, "confirmed"),
-    "Scala / Pekko": (5500, "confirmed"),
+    ELIXIR_PHOENIX: (5200, "confirmed"),
+    PYTHON_FT: (4800, "confirmed"),
+    GO_HTTP: (12500, "at_least"),
+    JAVA_HELIDON: (11000, "confirmed"),
+    PYTHON_GIL: (5200, "confirmed"),
+    SCALA_PEKKO: (5500, "confirmed"),
 }
 FOUR_VCPU_NOTE = {
     "confirmed": "measured {error:+.0%}",
@@ -122,80 +143,76 @@ FOUR_VCPU_NOTE = {
     "at_least": "passed once at {sessions:,} ({error:+.0%}); above it\nthe load generator is the limit",
 }
 # Appended to a measured panel's note.
-FOUR_VCPU_WHY = {"Java / Helidon Nima": "its 3 GiB heap runs out above this"}
+FOUR_VCPU_WHY = {JAVA_HELIDON: "its 3 GiB heap runs out above this"}
 # Not measured at 4 vCPU, with a point drawn from the curve.
 ESTIMATED: dict[str, str] = {}
 NOT_MEASURED_WHY = {
-    "Rust / Tokio": "not measured: the curve's {predicted:,.0f} sessions\nis more than this harness can drive",
-    "C++23 / uWebSockets": "not measured: 2 vCPU is already at the\nload generator's limit",
-    "Rust / mio": "not measured: two threads by design, and\n2 vCPU is at the load generator's limit",
+    RUST_TOKIO: "not measured: the curve's {predicted:,.0f} sessions\nis more than this harness can drive",
+    CPP_UWS: "not measured: 2 vCPU is already at the\nload generator's limit",
+    RUST_MIO: "not measured: two threads by design, and\n2 vCPU is at the load generator's limit",
 }
 SCALING_ORDER = [
-    "Elixir / Phoenix",
-    "Python 3.15t free-threaded",
-    "Go / net/http",
-    "Java / Helidon Nima",
-    "Python 3.15 GIL",
-    "Scala / Pekko",
-    "Rust / Tokio",
-    "C++23 / uWebSockets",
-    "Rust / mio",
+    ELIXIR_PHOENIX,
+    PYTHON_FT,
+    GO_HTTP,
+    JAVA_HELIDON,
+    PYTHON_GIL,
+    SCALA_PEKKO,
+    RUST_TOKIO,
+    CPP_UWS,
+    RUST_MIO,
 ]
 INK, MUTED = "#191919", "#666666"
 # Session-count label offsets in points, by vCPU: clear of the line and the curve.
 LABEL_OFFSET = {1: (6, -13), 2: (0, -15), 4: (0, 9)}
 
 
-# How each gateway's own code is written, shown in parentheses after its name.
+# How each gateway's own code is written.
 # "epoll": callbacks on an epoll event loop (uWebSockets' loop for C++, an
 # agent-written one for Rust / mio and OCaml). Every other gateway also ends
 # up on epoll on Linux, but behind its runtime's scheduler.
 STYLE = {
-    "C++23 / uWebSockets": "epoll",
-    "Rust / mio": "epoll",
-    "Rust / Tokio": "async",
-    "OxCaml": "epoll",
-    "OCaml 5.4": "epoll",  # the OxCaml epoll source, built with stock OCaml
-    "TypeScript / Bun": "event loop",
-    "Java / Helidon Nima": "virtual threads",
-    "Go / net/http": "goroutines",
-    "OxCaml / Async": "async",
-    "OCaml / Async": "async",
-    "Python 3.15t free-threaded": "async",
-    "Python 3.15 GIL": "async",
-    "Elixir / Phoenix": "actors",  # one BEAM process per connection
-    "Scala / Pekko": "actors",
+    CPP_UWS: "epoll",
+    RUST_MIO: "epoll",
+    RUST_TOKIO: "async",
+    OXCAML: "epoll",
+    OCAML: "epoll",  # the OxCaml epoll source, built with stock OCaml
+    TYPESCRIPT_BUN: "event loop",
+    JAVA_HELIDON: "virtual threads",
+    GO_HTTP: "goroutines",
+    OXCAML_ASYNC: "async",
+    OCAML_ASYNC: "async",
+    PYTHON_FT: "async",
+    PYTHON_GIL: "async",
+    ELIXIR_PHOENIX: "actors",  # one BEAM process per connection
+    SCALA_PEKKO: "actors",
 }
 # Gateway code runs as callbacks on one event loop, with no scheduler of
 # tasks, goroutines or actors in between.
 EVENT_LOOP = {name for name, style in STYLE.items() if style in ("epoll", "event loop")}
 
 
-def label(name: str) -> str:
-    return f"{name} ({STYLE[name]})"
-
-
 def render(out_path: Path) -> None:
-    fig, ax = plt.subplots(figsize=(11, 7), dpi=150)
+    """Compare 1-vCPU capacity with code size, highlighting the Pareto frontier."""
+    fig, ax = plt.subplots(figsize=(11, 5.7), dpi=150)
 
     for name, x, _, y, dx, dy, ha in RUNTIMES:
         if name in SCATTER_MERGED:
             continue
         is_pareto = name in PARETO
-        fill = "#f5b400" if is_pareto else "#2e6cd6"
+        fill = "#f5b400" if is_pareto else ONE_VCPU
         once = name in PASSED_ONCE
         ax.scatter(
             [x],
             [y],
             marker="D" if name in EVENT_LOOP else "o",
             s=(170 if is_pareto else 95) * (0.8 if name in EVENT_LOOP else 1),
-            alpha=0.92,
-            edgecolors=fill if once else "black",
-            linewidths=2.2 if once else (0.8 if is_pareto else 0.6),
+            edgecolors=fill if once else (INK if is_pareto else "white"),
+            linewidths=2.2 if once else 1,
             color="white" if once else fill,
             zorder=4 if is_pareto else 3,
         )
-        text = f"{SCATTER_LABELS.get(name, name)} ({STYLE[name]})"
+        text = SCATTER_LABELS.get(name, name)
         ax.annotate(
             text + ("\u2020" if name in TUNED else ""),
             xy=(x, y),
@@ -203,32 +220,48 @@ def render(out_path: Path) -> None:
             textcoords="offset points",
             fontsize=10.5,
             ha=ha,
+            va="center",
+            color=INK,
             weight="bold" if is_pareto else "normal",
             path_effects=[pe.withStroke(linewidth=3, foreground="white")],
             zorder=5,
         )
 
-    ax.set_xlabel("Concurrent sessions sustained at 1 vCPU", fontsize=11)
-    ax.set_ylabel("Lines of code", fontsize=11)
-    ax.set_title(
-        f"Sessions at 1 vCPU against lines of code ({RUN_LABEL})",
-        fontsize=13,
-        pad=14,
-    )
-    ax.grid(True, linestyle=":", alpha=0.25, zorder=0)
-    ax.set_axisbelow(True)
+        if is_pareto:
+            ax.annotate(
+                f"{x:,} streams · {y:,} lines",
+                xy=(x, y),
+                xytext=(dx, dy - 13),
+                textcoords="offset points",
+                ha=ha,
+                va="center",
+                fontsize=9.5,
+                color=MUTED,
+            )
 
-    ax.set_xlim(100, 12300)
-    ax.set_ylim(450, 2100)
+    ax.set_title("Lines of code vs. concurrent streams on 1 vCPU", loc="left",
+                 fontsize=14, weight="bold", color=INK, pad=16)  # fmt: skip
+    ax.set_xlabel("Concurrent streams", color=MUTED)
+    ax.set_ylabel("Lines of code", color=MUTED)
+    ax.set_xlim(0, 12200)
+    ax.set_ylim(400, 2050)
+    xticks = range(0, 12001, 2000)
+    yticks = range(600, 2001, 200)
+    ax.set_xticks(list(xticks), [f"{x:,}" for x in xticks], fontsize=9.5, color=MUTED)
+    ax.set_yticks(list(yticks), [f"{y:,}" for y in yticks], fontsize=9.5, color=MUTED)
+    ax.grid(linestyle=":", alpha=0.35)
+    ax.set_axisbelow(True)
+    ax.tick_params(length=0)
+    ax.spines[:].set_visible(False)
+
     shape: dict[str, Any] = {
         "linewidth": 0,
-        "markersize": 9,
-        "markerfacecolor": "#bdbdbd",
-        "markeredgecolor": "black",
+        "markersize": 8,
+        "color": ONE_VCPU,
     }
     handles = [
         Line2D([], [], marker="D", label="Callbacks on an event loop", **shape),
-        Line2D([], [], marker="o", label="Tasks, goroutines, threads or actors", **shape),
+        Line2D([], [], marker="o", label="Tasks, threads or actors", **shape),
     ]
     if PASSED_ONCE:
         handles.append(
@@ -239,35 +272,23 @@ def render(out_path: Path) -> None:
                 linewidth=0,
                 markersize=9,
                 markerfacecolor="white",
-                markeredgecolor="#2e6cd6",
+                markeredgecolor=ONE_VCPU,
                 markeredgewidth=2.2,
-                label="Passed once at this load; repeat pending",
+                label="Passed once at this load",
             )
         )
-    ax.legend(
-        handles=handles,
-        loc="upper left",
-        frameon=False,
-        fontsize=9.5,
-        title="How the server is written",
-        title_fontsize=9.5,
-        alignment="left",
-    )
-
-    footnote = (
-        "Yellow markers are Pareto-optimal: no other tested runtime beats them on both axes "
-        "(fewer lines AND more sessions).\n\u2020 same code at a changed deployment setting. At the "
-        "default: " + ";\n".join(f"{n} {v:,} ({why})" for n, (why, v) in TUNED.items()) + "."
-    )
+    ax.legend(handles=handles, loc="upper left", frameon=False, fontsize=10, handletextpad=0.3)
     fig.text(
-        0.99, 0.01, footnote, ha="right", va="bottom", fontsize=8.5, style="italic", color="#444"
-    )
+        0.01, 0.01,
+        "Gold means no other server handled as many streams with fewer lines of code.    "
+        "\u2020 Tuned deployment setting.",
+        ha="left", va="bottom", fontsize=8.5, color=MUTED,
+    )  # fmt: skip
 
-    # Leave room for the footnote, which grows by one line per tuned server.
-    plt.tight_layout(rect=(0, 0.015 + 0.021 * (footnote.count("\n") + 1), 1, 1))
-
+    fig.tight_layout(rect=(0, 0.035, 1, 1))
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    plt.savefig(out_path, dpi=150, bbox_inches="tight")
+    fig.savefig(out_path)
+    plt.close(fig)
     print(f"wrote {out_path}")
 
 
@@ -322,9 +343,9 @@ def render_vcpu(out_path: Path) -> None:
 def render_concurrency(out_path: Path) -> None:
     """Compare the two implementations in each language at the same CPU quota."""
     pairs = [
-        ("OCaml 5.4", "OCaml / Async", "OCaml 5.4"),
-        ("Rust", "Rust / Tokio", "Rust / mio"),
-        ("OxCaml", "OxCaml / Async", "OxCaml"),
+        (OCAML, OCAML_ASYNC, OCAML),
+        (RUST, RUST_TOKIO, RUST_MIO),
+        (OXCAML, OXCAML_ASYNC, OXCAML),
     ]
     sessions = {name: one for name, one, *_ in RUNTIMES}
     fig, ax = plt.subplots(figsize=(11, 3.1), dpi=150)
@@ -371,29 +392,29 @@ MOVES: list[tuple[str, list[tuple[str, int, int]], str]] = [
     (
         "Same server, before \u2192 after a code review by agents",
         [
-            ("OxCaml (epoll)", 4800, 9600),
-            ("Scala / Pekko", 1300, 2000),
-            ("Rust / mio (epoll)", 7500, 11400),
-            ("Go / net/http", 3200, 4800),
-            ("Elixir / Phoenix", 1300, 1700),
-            ("Python 3.15t", 1450, 1700),
+            (f"{OXCAML} (epoll)", 4800, 9600),
+            (SCALA_PEKKO, 1300, 2000),
+            (f"{RUST_MIO} (epoll)", 7500, 11400),
+            (GO_HTTP, 3200, 4800),
+            (ELIXIR_PHOENIX, 1300, 1700),
+            (PYTHON_FT, 1450, 1700),
         ],
-        "Moved 10% or less, up or down: C++, Java, Rust / Tokio, OCaml / Async, OxCaml / Async",
+        f"Moved 10% or less: C++23, {JAVA}, {RUST_TOKIO}, {OCAML_ASYNC}, {OXCAML_ASYNC}",
     ),
     (
         "Same code, one deployment setting changed",
         [
-            ("OxCaml / Async: scheduler limits", 2800, 6400),
-            ("OCaml / Async: scheduler limits", 2600, 5900),
-            ("Go: connections to the model", 4800, 5700),
-            ("Rust / Tokio: connections to the model", 6400, 7400),
-            ("Java: carrier threads", 3400, 3700),
+            (f"{OXCAML_ASYNC} scheduler limits", 2800, 6400),
+            (f"{OCAML_ASYNC} scheduler limits", 2600, 5900),
+            (f"{GO} model connections", 4800, 5700),
+            (f"{RUST_TOKIO} model connections", 6400, 7400),
+            (f"{JAVA} carrier threads", 3400, 3700),
         ],
         "",
     ),
     (
         "Same server, one bug fixed in the load generator",
-        [("TypeScript / Bun", 3900, 5900)],
+        [(TYPESCRIPT_BUN, 3900, 5900)],
         "",
     ),
 ]
@@ -513,7 +534,7 @@ def render_scaling(out_path: Path) -> None:
         for x, y, text in labels:
             ax.annotate(text, (x, y), xytext=LABEL_OFFSET[x], textcoords="offset points",
                         ha="left" if x == 1 else "center", fontsize=8.5, color=INK)  # fmt: skip
-        ax.text(0.04, 0.96, label(name), transform=ax.transAxes, ha="left", va="top", fontsize=10.5,
+        ax.text(0.04, 0.96, name, transform=ax.transAxes, ha="left", va="top", fontsize=10.5,
                 fontweight="bold", color=INK)  # fmt: skip
         ax.text(0.04, 0.87, note, transform=ax.transAxes, ha="left", va="top", fontsize=8.5,
                 color=MUTED)  # fmt: skip
@@ -562,9 +583,9 @@ def render_scaling(out_path: Path) -> None:
 # Three ways of splitting the gateways, each a list of (lane label, members).
 # GC includes Python (reference counts plus a cycle collector) and the BEAM
 # (one small heap and collector per process).
-_NO_GC = {"C++23 / uWebSockets", "Rust / mio", "Rust / Tokio"}
-_AOT = _NO_GC | {"Go / net/http", "OxCaml", "OCaml 5.4", "OxCaml / Async", "OCaml / Async"}
-_INTERPRETED = {"Python 3.15t free-threaded", "Python 3.15 GIL"}
+_NO_GC = {CPP_UWS, RUST_MIO, RUST_TOKIO}
+_AOT = _NO_GC | {GO_HTTP, OXCAML, OCAML, OXCAML_ASYNC, OCAML_ASYNC}
+_INTERPRETED = {PYTHON_FT, PYTHON_GIL}
 _ACTORS = {name for name, style in STYLE.items() if style == "actors"}
 _ALL = {r[0] for r in RUNTIMES}
 PATTERNS: list[tuple[str, list[tuple[str, set[str]]]]] = [
@@ -591,9 +612,9 @@ PATTERNS: list[tuple[str, list[tuple[str, set[str]]]]] = [
 ]
 # Same language or same VM, one thing changed: (label, slower, faster).
 PAIRS = [
-    ("Rust: tasks \u2192 event loop", "Rust / Tokio", "Rust / mio"),
-    ("OxCaml: tasks \u2192 event loop", "OxCaml / Async", "OxCaml"),
-    ("JVM: Pekko actors \u2192 virtual threads", "Scala / Pekko", "Java / Helidon Nima"),
+    (f"{RUST} tasks \u2192 event loop", RUST_TOKIO, RUST_MIO),
+    (f"{OXCAML} tasks \u2192 event loop", OXCAML_ASYNC, OXCAML),
+    ("JVM 25 Pekko actors \u2192 virtual threads", SCALA_PEKKO, JAVA_HELIDON),
 ]
 
 
@@ -622,8 +643,10 @@ def render_patterns(out_path: Path) -> None:
     for x, names in by_x.items():
         # Builds that share a scatter marker share a name here too.
         names = [SCATTER_LABELS.get(n, n) for n in names if n not in SCATTER_MERGED]
-        names_ax.text(x, 0.02, "  \u00b7  ".join(names), rotation=90, ha="center", va="bottom",
-                      fontsize=8, color=INK)  # fmt: skip
+        if names:
+            names_ax.text(x, 0.02, "\n".join(names), rotation=90, va="bottom",
+                          ha="left" if len(names) > 1 else "center",
+                          fontsize=8, color=INK)  # fmt: skip
     for ax, (title, lanes) in zip(strip_axes, PATTERNS, strict=True):
         assert sorted(n for _, members in lanes for n in members) == sorted(sessions), title
         for row, (_lane, members) in enumerate(lanes):

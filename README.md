@@ -2,19 +2,33 @@
 
 **If I'm going to have a coding agent write my WebSocket server anyway, what language should I ask it to use?**
 
-I used Claude, Codex and Gemini to write the same Speech to Text WebSocket server in various languages and runtimes. Each server forwards audio to a simulated speech model once a second and returns the transcript.
+I used Claude, Codex and Gemini to write the same Speech to Text WebSocket server in various languages and runtimes.
 
-I did read the code (mostly). But if we're headed for a world where nobody reads it, I figured I'd try to stay out of the way and let the agents run amok.
+I did read the code (mostly), but I tried to stay out of the way and let the agents run amok.
 
-![Bars show concurrent streams on 1 vCPU and dots show totals on 2 vCPUs. Rust with mio handled 11,400 streams on 1 vCPU, OCaml 9,700, OxCaml 9,600 and C++ 8,700.](docs/capacity-by-vcpu.png)
+## How it works
+
+We swap out the **WebSocket server** in the middle for each implementation below.
+
+```mermaid
+flowchart LR
+    clients[Simulated clients] -->|Audio every 20 ms| server["`WebSocket server
+    (under test)`"]
+    server -->|One batch per second| inference[Simulated speech-to-text inference server]
+    inference -->|Transcript| server
+    server -->|Partial transcript| clients
+    style server fill:#dbeafe,stroke:#2563eb,stroke-width:3px,color:#0f172a
+```
+
+How many clients can we serve before replies [come back late or go missing](docs/METHODOLOGY.md#the-slo-what-passing-means)?
+
+![Bars show concurrent streams on 1 vCPU and dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled 11,400 streams on 1 vCPU, OCaml 5.4.1 handled 9,700, OxCaml 5.2.0+ox handled 9,600 and C++23 handled 8,700.](docs/capacity-by-vcpu.png)
 
 ## How I'd read this chart
 
-This is roughly the relative perf I got out of the agents in December 2026, after [code review and tuning](docs/RESULTS.md#takeaways). How much of that is the language/runtime and how much is the agents' ability to use it? I can't tease the two apart.
+This is what I got out of the agents in December 2026. How much of that is the language and how much is the agents' ability to use it? I can't tease the two apart.
 
-I'm particularly suspicious of that C++ number. Rust is fast, but **31% more streams than C++** on one vCPU?!
-
-A good C++ engineer could probably squeeze more perf out of that implementation. But even if I read every line of code, *would I know what to change?*
+I'm suspicious of that C++ number. A good C++ engineer could probably squeeze more perf out of it. But even if I read every line of code, *would I know what to change?*
 
 ## Should we rewrite our OCaml server in Rust?
 
@@ -22,70 +36,74 @@ Going from OCaml + Async to Rust + Tokio buys us ~25% more capacity. Pretty good
 
 But what if we stayed in OCaml and had the agent write the event loop too?
 
-![Agent-written event loops handled 64% more streams in OCaml, 54% more in Rust and 50% more in OxCaml than the corresponding async implementations.](docs/async-vs-event-loop.png)
+![Agent-written event loops handled 64% more streams in OCaml 5.4.1, 54% more in Rust 1.95.0 and 50% more in OxCaml 5.2.0+ox than the corresponding async implementations.](docs/async-vs-event-loop.png)
 
 **~64% more capacity and we still have a garbage collector!**
 
 Incidentally, the async implementations use `epoll` too. [So where's the time going?](docs/RESULTS.md#the-styles-and-why-the-agent-written-loop-wins)
 
-## Could we pass the benchmark without ever calling the model?
+## Rust vs. Python
 
-Turns out we could!
+The agents wrote just **[20 more lines of Rust than Python](docs/RESULTS.md#lines-of-code)** (617 vs 597). On one vCPU, [our tuned Rust + Tokio server](services/rust-axum/BENCHMARK.md) handled **4.35× as many streams** as Python + FastAPI (7,400 vs 1,700).
 
-I spent a decent chunk of time trying to figure out how the agents might game the benchmark. Here's what happened when we [deliberately taught a test server to cheat](loadgen/rust/src/refgw/mod.rs).
+![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and 11,400 in 948 lines with mio.](docs/loc-vs-capacity.png)
 
-| Test server | Replies | Model calls | Median latency | Old verdict |
-|---|---:|---:|---:|---|
-| Original | 2,000 | 2,000 | 109 ms | Pass |
-| Skipped the model | 2,000 | **0** | **43 ms** | **Pass** |
+Ok, but which session loop would you rather read, [the Rust one](services/rust-axum/src/session.rs) or [the Python one](services/python-fastapi/app/session.py)?
 
-The [new harness](docs/METHODOLOGY.md#validation) caught it. The simulator had no record of ever receiving the audio.
+Even if nobody reads the code, the agents still have to iterate. [FastAPI can reload on save](https://fastapi.tiangolo.com/fastapi-cli/). Rust has incremental compilation. How much time and CPU did the agents spend getting the tests to pass?
 
-I wonder if this is where I'll end up spending most of my time as a software engineer, figuring out how to verify that the agents actually did what I asked. And of course I had the agents help me with that too :-)
+We didn't measure that. Tokens might become too cheap to meter, but CPU time and opportunity cost might not!
+
+## Can we predict what happens at 4 vCPUs?
+
+**I'd still benchmark the size I plan to run.** We fit a curve based on Amdahl's law to the 1 and 2 vCPU results. At 4 vCPUs, two of the six servers handled over 50% more streams than we predicted.
+
+![Predicted and measured capacity on 4 vCPUs. Scala 3.3.7 beat the prediction by 57% and Go 1.26.10 by at least 62%. Java 25.0.3+9 fell 19% short.](docs/scaling-to-4-vcpu.png)
+
+We assume we can scale horizontally without limit by adding replicas. Here we measured vertical scaling by giving one server more vCPUs.
 
 ## Results
 
-These are exploratory results from one machine (i9-13900F). I'd treat differences under 10% as ties.
+These are exploratory results from one machine (Intel i9-13900F). I'd treat differences under **10%** as ties.
 
-<details>
-<summary>All 14 servers, lines of code and pass criteria</summary>
+### Concurrent streams across all 14 servers
 
-| Server | Style | 1 vCPU | 2 vCPU | Lines of code |
-|---|---|---:|---:|---:|
-| [Rust, two `mio` threads](services/rust-sync) | agent-written event loop | **11,400** | ≥ 12,400 | 948 |
-| [OCaml 5.4](services/ocaml-epoll) | agent-written event loop | 9,700 | — | 985 |
-| [OxCaml](services/ocaml-oxcaml-epoll) | agent-written event loop | 9,600 | — | 980 |
-| [C++23 + uWebSockets](services/cpp23-uwebsockets) | event loop (the library's) | 8,700 | ≥ 12,600 | 1,303 |
-| [Rust + Axum / Tokio](services/rust-axum) | async tasks | 7,400† | 10,800† | 617 |
-| [OxCaml + Async](services/ocaml-oxcaml) | async tasks | 6,400† | — | 1,930 |
-| [TypeScript on Bun](services/typescript-bun) | event loop (the runtime's) | 5,900 | not measured | 932 |
-| [OCaml 5.4 + Async](services/ocaml-websocket-async) | async tasks | 5,900† | — | 1,039 |
-| [Go + `net/http`](services/go-nethttp) | goroutines | 5,700† | 6,900† | 802 |
-| [Java 25 + Helidon Níma](services/java-helidon-nima) | virtual threads | 3,700† | 7,200† | 1,013 |
-| [Scala 3 + Pekko](services/scala-pekko) | actors | 2,000 | 2,800 | 846 |
-| [Python 3.15 free-threaded + FastAPI](services/python-fastapi) | async tasks | 1,700 | 3,000 | 597 |
-| [Python 3.15 with the GIL + FastAPI](services/python-fastapi) | async tasks | 1,700 | 3,000 | 597 |
-| [Elixir + Phoenix](services/elixir-phoenix) | actors | 1,700 | 2,900 | 801 |
+Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest load that passed twice.
 
-- Each number is the highest load that passed twice, except **≥** which passed once before the load generator hit its limit. **—** means a single-threaded event loop or scheduler. **†** marks a [tuned setting](docs/RESULTS.md#the-rows-that-depend-on-a-setting).
-- Measured from the newest audio frame, replies must arrive within 200 ms at p50 and 350 ms at p95. The benchmark allows at most one error per 100,000 session-seconds and zero incorrect replies. [Full rules](docs/METHODOLOGY.md#the-slo-what-passing-means)
+| Server                                                            | Concurrency model          |     1 vCPU |      2 vCPUs | Lines of code |
+|-------------------------------------------------------------------|----------------------------|-----------:|-------------:|--------------:|
+| [Rust 1.95.0 / `mio` (two threads)](services/rust-sync)           | agent-written event loop   | **11,400** |     ≥ 12,400 |           948 |
+| [OCaml 5.4.1](services/ocaml-epoll)                               | agent-written event loop   |      9,700 |            — |           985 |
+| [OxCaml 5.2.0+ox](services/ocaml-oxcaml-epoll)                    | agent-written event loop   |      9,600 |            — |           980 |
+| [C++23 / uWebSockets](services/cpp23-uwebsockets)                 | event loop (the library's) |      8,700 |     ≥ 12,600 |         1,303 |
+| [Rust 1.95.0 / Axum + Tokio](services/rust-axum)                  | async tasks                |     7,400† |      10,800† |           617 |
+| [OxCaml 5.2.0+ox / Async](services/ocaml-oxcaml)                  | async tasks                |     6,400† |            — |         1,930 |
+| [TypeScript 6.0.3 / Bun 1.3.13](services/typescript-bun)          | event loop (the runtime's) |      5,900 | not measured |           932 |
+| [OCaml 5.4.1 / Async](services/ocaml-websocket-async)             | async tasks                |     5,900† |            — |         1,039 |
+| [Go 1.26.10 / `net/http`](services/go-nethttp)                    | goroutines                 |     5,700† |       6,900† |           802 |
+| [Java 25.0.3+9 / Helidon Níma](services/java-helidon-nima)        | virtual threads            |     3,700† |       7,200† |         1,013 |
+| [Scala 3.3.7 / Pekko](services/scala-pekko)                       | actors                     |      2,000 |        2,800 |           846 |
+| [Python 3.15.2t free-threaded / FastAPI](services/python-fastapi) | async tasks                |      1,700 |        3,000 |           597 |
+| [Python 3.15.2 with the GIL / FastAPI](services/python-fastapi)   | async tasks                |      1,700 |        3,000 |           597 |
+| [Elixir 1.19.5 / Phoenix](services/elixir-phoenix)                | actors                     |      1,700 |        2,900 |           801 |
 
-</details>
+- **≥** The server passed once at this load before the load generator hit its limit.
+- **—** The event loop or scheduler runs on a single thread.
+- **†** The server ran with a [tuned deployment setting](docs/RESULTS.md#the-rows-that-depend-on-a-setting).
+
+### What counts as a pass?
+
+| Check | Limit |
+|-------|-------|
+| Reply latency from the newest audio frame | p50 ≤ 200 ms, p95 ≤ 350 ms |
+| Reply latency from the oldest audio frame | p50 ≤ 1,200 ms, p95 ≤ 1,650 ms |
+| Oldest-frame latency weighted by frame count | p95 ≤ 1,650 ms |
+| Errors | At most 1 per 100,000 session-seconds |
+| Incorrect replies or lost audio | None |
+
+[Full rules and how we verify each reply](docs/METHODOLOGY.md#the-slo-what-passing-means)
 
 Got a faster implementation? Send a PR with before and after numbers on the same machine.
-
-## How it works
-
-```mermaid
-flowchart LR
-    loadgen["Load generator (Rust)<br/>N WebSocket sessions<br/>20 ms / 640 B PCM frames"]
-    gw["Server under test<br/>buffers per connection<br/>flushes every 1000 ms"]
-    infer["Inference simulator (Rust)<br/>deterministic, simulated ASR latency"]
-    loadgen -- "WS: PCM frames" --> gw
-    gw -- "HTTP: batched PCM" --> infer
-    infer -- "JSON stats + transcript" --> gw
-    gw -- "WS: partial JSON" --> loadgen
-```
 
 ## Running it
 
@@ -99,6 +117,14 @@ docker compose --profile loadgen run --rm loadgen \
   --url ws://rust-axum-single:3000/ws/stt --sessions 50 --warmup-secs 5 --measure-secs 15
 docker compose --profile single --profile loadgen down
 ```
+
+## To do
+
+- [ ] Give the agents the same small change in each language. Measure elapsed time, CPU time and attempts until tests pass. Track initial builds separately from incremental edits.
+- [ ] Add [Rattle](https://github.com/anthropics/rattle). Anthropic released it as a research preview to explore formal verification as agents write more of the code.
+- [ ] Add [Blood](https://github.com/anomalyco/blood). I'm curious how much time its incremental checks and selective test runs would save here.
+
+---
 
 [Detailed results](docs/RESULTS.md) · [Methodology](docs/METHODOLOGY.md) · [Research log and other docs](docs/README.md)
 

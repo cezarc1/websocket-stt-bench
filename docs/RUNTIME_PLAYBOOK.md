@@ -215,8 +215,9 @@ bullets (this is where the differentiator + the honest negative results live),
 subsection with the real bracket tables. Keep the TL;DR terse; depth goes in
 the sweep section.
 
-Regenerate the graph: the data points are **hardcoded** in
-`analysis/stt_analysis/comparison_chart_gen.py` — add a row to `RUNTIMES`
+Use the language and runtime versions from the measured build in both
+`README.md` and `docs/RESULTS.md`. Define the same label once in
+`analysis/stt_analysis/comparison_chart_gen.py` and add a row to `RUNTIMES`
 (tuple order: `name, sessions@1vCPU, sessions@2vCPU, LOC, dx, dy, ha`;
 `PARETO` is computed automatically), then run it from
 the `analysis/` dir with an explicit out path back to repo `docs/`:
@@ -225,8 +226,8 @@ stt_analysis.comparison_chart_gen --out ../docs/loc-vs-capacity.png
 --vcpu-out ../docs/capacity-by-vcpu.png
 --concurrency-out ../docs/async-vs-event-loop.png --moves-out
 ../docs/what-moved-the-numbers.png --scaling-out ../docs/scaling-to-4-vcpu.png`.
-The README shows the vCPU and concurrency charts. The other three are in
-`docs/RESULTS.md`.
+The README shows the vCPU, concurrency, code size and scaling charts.
+`docs/RESULTS.md` includes code size, scaling and the other before/after comparisons.
 
 ### Phase 8 — Memory, then PR  ([ASK] before opening the PR)
 
