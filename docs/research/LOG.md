@@ -1816,3 +1816,12 @@ Results of what was still running in the 21:25 entry above.
 - **Change 1, skip the read that finds nothing** (rattle-async). After a TCP read that doesn't fill the buffer, wait for the next event before reading again. A socket whose peer has closed must still be read to its end. *Prediction: 5,300 to 5,700 streams (60%); `read` calls per frame fall to about 1.0 to 1.1 (90%).*
 - **Change 2, stop the self-waking** (rattle-h2). *Prediction: 100 to 250 more streams, so it may not meet the rule on capacity (60%); CPU at 1,400 falls from 100% to under 45% (80%).* It removes a real defect either way, so if it falls short on capacity it is reported as that, not as a gain.
 - **Source:** `results/homelab/profile/` (local).
+
+### 2026-12-28 00:08 — Rattle, change 1: 5,200 streams, from 4,800
+
+- **Change:** no `read` after one that took all there was (`services/rattle/patches/rattle-async-skip-empty-read.patch`, commit `70d1365`, image `rattle-hc-1`, `sha256:9b3ca670…`).
+- **Result:** 5,200 confirmed (two passes, added p50 61 and 66 ms), 5,300 fails on newest p95. Bounded by the server. Kept: 400 more than the baseline, and the rule asks for more than 200.
+- **Prediction missed, a little:** 5,300 to 5,700 was predicted at 60%. An empty `read` must cost less than half of a pair. Reads per frame haven't been counted again yet, so that part of the prediction is open.
+- **Review:** an agent that didn't write it accepted it, and found no sign that it keys on the workload. In the first version it had reproduced two bugs: bytes behind TCP urgent data waited for the next event, and a read into an empty buffer hung. Both are fixed and tested. Neither was ever measured or published.
+- **Checks:** 16 socket tests, conformance in Compose and on the node, and rattle-async's own edge tests with 5 kinds of new ones. A version without the memory for closed sockets fails them, as does the first version.
+- **Source:** `results/homelab/v2/rattle-hc-1` (local).
