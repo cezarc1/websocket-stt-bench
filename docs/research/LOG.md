@@ -1887,3 +1887,15 @@ Results of what was still running in the 21:25 entry above.
 - **Change:** as logged at 00:14, in the version that rattle-h2's own proof accepts. The only difference is a contract on `keep`, so the code that runs is the same.
 - **It stacks on `rattle-hc-3`** (the session proofs), so it is compared with that one, or with the best before it if that is higher.
 - *Prediction: 0 to 200 more streams than the best so far (65%), so probably no capacity gain under the rule of more than 200. CPU at 1,400 streams falls from 100% to under 45% (80%).* If only the second comes true, it is kept and reported as a repaired defect.
+
+### 2026-12-28 04:27 — Rattle, `rattle-hc-2`: 5,000 streams, the first number for a server whose whole proof passes
+
+- **Image:** change 1 repaired, no Rosetta patch, commit `05da7f8`, `sha256:e810d63f…`. The check of the whole program passed on the node from clean sources, and so did conformance.
+- **Result:** 5,000 confirmed (two passes, added p50 39 and 43 ms). 5,100 passed once and failed once, 5,200 and 5,300 fail, all on newest p95. Bounded by the server.
+- **Prediction missed:** 5,100 to 5,300 was predicted at 75%.
+- **Change 1 no longer counts as a gain.** The rule asks for more than 200 over the best before it, and this is exactly 200 over the untuned 4,800. The refused first version, `rattle-hc-1`, had 5,200.
+- **Why it is lower than `rattle-hc-1` isn't known.** The repair takes a lock per read, which would cost something. But the two ran hours apart, once each, and two passes are a thin confirmation (±1 to 2 steps). At 5,200, `rattle-hc-1` passed twice and this one failed once, by a wide margin (newest p95 452 ms, limit 350). A control run of an earlier image is needed to tell the two apart.
+- **Next:** `rattle-hc-3`. Its prediction stands, now as 4,900 to 5,100. `rattle-hc-4` is compared with the best so far that has its proof.
+- **A lost turn:** the first try at this measurement stopped at once, since the frozen copy had no `stt-eval`. Nothing was measured. The script now checks its inputs before it queues.
+- **Not eligible for publication,** like every other run here: three pods from outside the benchmark were on the node.
+- **Source:** `results/homelab/v2/rattle-hc-2` (local).
