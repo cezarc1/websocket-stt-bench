@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Building this target checks its proofs.
+rattle_library(
+    name = "stt_core",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

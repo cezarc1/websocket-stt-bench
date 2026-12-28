@@ -1,0 +1,62 @@
+pub mod Frames
+pub mod Rules
+pub mod Sessions
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.stt_protocol.crate.needs use
+    session-impl-Session-elapse-returns-clause-flushed-goal, session-impl-Session-read_frame-returns-clause-keeps-goal,
+    session-impl-Session-read_part-returns-in-Some-clause-quiet-goal,
+    session-impl-Session-read_part-returns-in_err-read_message-clause-quiet-goal,
+    session-impl-Session-receive-returns-clause-quiet-goal
+from Rattle.stt_core.specs.Flights use Moves, starts
+from Rattle.stt_protocol.specs.Rules use Quiet
+from Rattle.stt_protocol.crate.proofs.Frames use body_unique
+from Rattle.stt_protocol.crate.proofs.Rules use hears_none, quiet_after, quiet_frame, quiet_silent, quiet_still, quiet_then
+from RattleGenerated.Prelude use Some, ThisTarget, ◌+◌, ◌/◌, ◌≡◌
+from native.List use get_elem?, get_elem?-eq-get_or
+
+pub ruleset default_tactic = (auto, hears_none, quiet_frame, quiet_silent, quiet_still, quiet_then)
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  -- The decoder's frame has the same payload and the same end as the one in question, so it is `Binary`, and
+  -- `read_message` has to take it.
+  pub session-impl-Session-read_frame-returns-clause-keeps {𝓁} : session-impl-Session-read_frame-returns-clause-keeps-goal {𝓁}
+  session-impl-Session-read_frame-returns-clause-keeps known end payload (streams, whole, room) (is, body, long) =
+    let frame = known.in-Some-decode.field-0 in
+    let (ends_there, same) =
+        body_unique known.args.input.old payload frame.payload.now end frame.consumed body (known.decode.ensures.body frame (grind_qf)) in
+    let first = known.decode.ensures.opcode frame (grind_qf) in
+    let begins : get_elem? known.args.input.old 0 ≡ Some 130 =
+        grind (is, known.element-input.is, get_elem?-eq-get_or known.args.input.old 0) in
+    grind (first, begins, ends_there, same, long, streams, whole, room, known.match-opcode)
+
+  -- Only the input grew before it was read.
+  pub session-impl-Session-receive-returns-clause-quiet {𝓁} : session-impl-Session-receive-returns-clause-quiet-goal {𝓁}
+  session-impl-Session-receive-returns-clause-quiet known =
+    quiet_after known.args.self.old _ known.args.self.new known.args.now (grind_qf) known.read_input.ensures.quiet
+
+  -- Only the split message was taken out before it was read.
+  pub session-impl-Session-read_part-returns-in-Some-clause-quiet {𝓁} : session-impl-Session-read_part-returns-in-Some-clause-quiet-goal {𝓁}
+  session-impl-Session-read_part-returns-in-Some-clause-quiet known =
+    quiet_after known.args.self.old _ known.args.self.new known.args.now (grind_qf) known.read_message.ensures.quiet
+
+  pub session-impl-Session-read_part-returns-in_err-read_message-clause-quiet {𝓁} : session-impl-Session-read_part-returns-in_err-read_message-clause-quiet-goal {𝓁}
+  session-impl-Session-read_part-returns-in_err-read_message-clause-quiet known =
+    quiet_after known.args.self.old _ known.args.self.new known.args.now (grind_qf) known.read_message.ensures.quiet
+
+  -- The frames are those that `read_input` kept after the request began.
+  pub session-impl-Session-elapse-returns-clause-flushed {𝓁} : session-impl-Session-elapse-returns-clause-flushed-goal {𝓁}
+  unfolding Quiet
+  session-impl-Session-elapse-returns-clause-flushed known =
+    let (frames, (heard, sent, goes, time)) = known.read_input.ensures.quiet in
+    let old = known.args.self.old in
+    let request = known.in_ok-request.field-0 in
+    let step : Moves (starts request.batch.oldest request.batch.newest request.audio) old.flight known.borrow-tick.new =
+        grind (known.tick-request.ensures.step, known.in_ok-request.is) in
+    (frames, (
+        grind_qf,
+        λ streams.
+            let due = time.0 (grind_qf) streams in
+            ((known.lateness.result / old.settings.flush_interval + 1, due), grind (due), grind (due)),
+        grind_qf,
+        (known.borrow-tick.new, step, heard),
+        (_, sent, grind_qf, grind_qf)))

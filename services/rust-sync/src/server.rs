@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use mio::net::TcpListener;
 use mio::{Events, Interest, Poll, Token};
 
+use crate::audio::Spares;
 use crate::config::Config;
 use crate::inference::{self, Done, InferHandle};
 use crate::session::{Conn, Outcome, Tick, ws_token};
@@ -61,6 +62,7 @@ pub(crate) struct Server {
     config: Config,
     conns: ConnMap,
     timers: Timers,
+    spares: Spares,
     next_id: usize,
 }
 
@@ -80,6 +82,7 @@ impl Server {
             config,
             conns: ConnMap::default(),
             timers: BinaryHeap::new(),
+            spares: Spares::default(),
             next_id: FIRST_CONN_ID,
         }
     }
@@ -132,7 +135,14 @@ impl Server {
     }
 
     fn drain_results(&mut self, closing: &mut Vec<usize>) {
-        while let Ok((owner, tag, result)) = self.done_rx.try_recv() {
+        while let Ok(done) = self.done_rx.try_recv() {
+            let Done {
+                owner,
+                tag,
+                result,
+                audio,
+            } = done;
+            self.spares.give(audio);
             if let Some(conn) = self.conns.get_mut(&owner)
                 && matches!(
                     conn.on_done(self.poll.registry(), tag, result, &self.config),
@@ -156,9 +166,9 @@ impl Server {
             match conn.on_timer(now, &self.config) {
                 Tick::Keep => self.timers.push(Reverse((conn.deadline(), id))),
                 Tick::Flush(batch) => {
-                    self.infer
-                        .submit(id, batch.tag(), conn.pcm().to_vec(), self.config.cpu_passes);
-                    conn.begin_pending(batch, now);
+                    let tag = batch.tag();
+                    let audio = conn.begin_pending(batch, now, self.spares.take());
+                    self.infer.submit(id, tag, audio, self.config.cpu_passes);
                     self.timers.push(Reverse((conn.deadline(), id)));
                 }
                 Tick::Timeout(elapsed_ms) => {

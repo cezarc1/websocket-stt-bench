@@ -5,6 +5,7 @@ use std::time::Instant;
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
 
+use crate::audio::AudioBuf;
 use crate::config::Config;
 use crate::protocol::{ErrorKind, InferResponse};
 
@@ -24,7 +25,9 @@ pub(super) struct Slot {
     pub(super) state: State,
     pub(super) owner: Option<usize>,
     pub(super) tag: u64,
-    req: Vec<u8>,
+    /// Kept until the response is in, because a retry sends it again.
+    req: Option<AudioBuf>,
+    head: Vec<u8>,
     resp: Vec<u8>,
     started: Instant,
     retried: bool,
@@ -39,7 +42,8 @@ impl Slot {
             state: State::Disconnected,
             owner: None,
             tag: 0,
-            req: Vec::with_capacity(64 * crate::config::FRAME_BYTES),
+            req: None,
+            head: Vec::new(),
             resp: Vec::with_capacity(512),
             started: Instant::now(),
             retried: false,
@@ -69,20 +73,18 @@ impl Slot {
         self.interest = None;
     }
 
-    pub(super) fn build(&mut self, config: &Config, body: &[u8], cpu_passes: u32) {
+    pub(super) fn build(&mut self, config: &Config, mut audio: AudioBuf, cpu_passes: u32) {
         self.started = Instant::now();
         self.retried = false;
         self.resp.clear();
-        self.req.clear();
-        let _ = write!(
-            self.req,
-            "POST {} HTTP/1.1\r\nHost: {}\r\nx-cpu-passes: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-            config.inference_path,
-            config.inference_host,
-            cpu_passes,
-            body.len()
-        );
-        self.req.extend_from_slice(body);
+        self.head.clear();
+        write_head(&mut self.head, config, cpu_passes, audio.pcm().len());
+        audio.set_head(&self.head);
+        self.req = Some(audio);
+    }
+
+    pub(super) fn take_audio(&mut self) -> AudioBuf {
+        self.req.take().expect("request")
     }
 
     pub(super) fn dial(&mut self, addr: SocketAddr) -> io::Result<()> {
@@ -118,8 +120,9 @@ impl Slot {
                 }
                 State::Sending { mut off } => {
                     let s = self.sock.as_mut().expect("sock");
-                    while off < self.req.len() {
-                        match s.write(&self.req[off..]) {
+                    let req = self.req.as_ref().expect("request").request();
+                    while off < req.len() {
+                        match s.write(&req[off..]) {
                             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                             Ok(n) => off += n,
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -220,6 +223,21 @@ impl Slot {
             self.started.elapsed().as_secs_f64() * 1000.0,
         )))
     }
+}
+
+fn write_head(out: &mut Vec<u8>, config: &Config, cpu_passes: u32, content_length: usize) {
+    let _ = write!(
+        out,
+        "POST {} HTTP/1.1\r\nHost: {}\r\nx-cpu-passes: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        config.inference_path, config.inference_host, cpu_passes, content_length
+    );
+}
+
+/// The head's length depends only on the configuration, so a bad one stops the server at startup.
+pub(super) fn check_head_fits(config: &Config) {
+    let mut longest = Vec::new();
+    write_head(&mut longest, config, u32::MAX, usize::MAX);
+    assert!(AudioBuf::head_fits(&longest), "INFERENCE_URL is too long");
 }
 
 pub(super) enum Step {

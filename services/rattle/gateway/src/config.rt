@@ -1,0 +1,61 @@
+//! Settings from the environment. A value that can't be read counts as absent, as in the other gateways.
+
+use std::env;
+use std::str::FromStr;
+use std::time::SystemTime;
+use stt_protocol::session::Settings;
+
+pub struct Config {
+    pub port: u16,
+    pub inference_url: String,
+    pub inference_connections: usize,
+    pub worker_threads: usize,
+    pub phase_jitter_us: u64,
+    pub settings: Settings,
+}
+
+impl Config {
+    pub fn from_env() -> Config {
+        let threads = match read("WORKER_THREADS", 0) {
+            0 => std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1),
+            count => count,
+        };
+        Config {
+            port: read("PORT", 9500),
+            inference_url: env::var("INFERENCE_URL").unwrap_or("http://inference-server:9000".to_string()),
+            inference_connections: read("INFERENCE_HTTP_CLIENTS", 32usize).max(1),
+            worker_threads: threads,
+            phase_jitter_us: read("FLUSH_PHASE_JITTER_MS", 0u64).min(60_000) * 1000,
+            settings: Settings {
+                cpu_passes: read("CPU_PASSES", 4),
+                model_delay_ms: read("MODEL_DELAY_MS", 75),
+                flush_interval: read("FLUSH_INTERVAL_MS", 1000u64).clamp(1, 60_000) * 1000,
+            },
+        }
+    }
+}
+
+fn read<T: FromStr>(name: &str, default: T) -> T {
+    env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+}
+
+/// Random numbers up to a limit, from the splitmix64 generator.
+pub struct Phases {
+    limit: u64,
+    state: u64,
+}
+
+impl Phases {
+    pub fn new(limit: u64) -> Phases {
+        let seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|time| time.as_nanos() as u64);
+        Phases { limit, state: seed.unwrap_or(1) }
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ (mixed >> 31)) % (self.limit + 1)
+    }
+}

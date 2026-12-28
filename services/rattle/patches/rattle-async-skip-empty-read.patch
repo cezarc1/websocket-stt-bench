@@ -1,0 +1,697 @@
+diff --git a/README.md b/README.md
+index ea3c108..086b222 100644
+--- a/README.md
++++ b/README.md
+@@ -96,7 +96,7 @@ runtime checks.
+ | The result of `select`, `join`, a timeout, and `wait` in a thread comes from the futures' own rules | **Proved** | `kit/specs/Pairs.antt`, `kit/specs/Waits.antt`, `TimesOut` in `runtime/specs/Results.antt` | – |
+ | A sleep or a timeout is due at the time of the call and its duration, or at the end of time | **Proved** | `deadline` in `core/src/ticks.rt` | That Linux's clock goes on, and that the timer is set to it, which is plain from `time.rt` and tested |
+ | Bytes that pass through a `Pipe` come out once and in order, however often a step is dropped, and its count of them is right | **Proved** of every history of the real contracts of its count | `WhatWentOutCameIn` in `core/specs/Transits.antt`, `runtime/src/pipe.rt` | That Linux moves as many bytes as it says, and in order (F) |
+-| Nobody waits for a socket without having cleared its old news first | **Proved** | `Cleared` in `runtime/src/net.rt`, which only `clear` makes | That the code looks in between, which is plain from it |
++| Nobody waits for a socket without having cleared its old news first | **Proved** | `Cleared` in `runtime/src/cleared.rt`, which only `now` makes | That the code looks in between, which is plain from it. After a TCP read that took all there was, also E13 in [SPEC.md](SPEC.md), and that `has_read` keeps a `Cleared` only then, which is tested in `tests/edges` |
+ | Permits, tokens, intervals, sets of tasks, broadcasts, `spawn_any` and the reader of lines each do what [SPEC.md](SPEC.md#what-each-part-of-the-kit-promises) says | **Proved** of each step | `core/src/{permits,flag,ticks,group,cast,reply,ahead}.rt` | That who has an `Owed` or a `Givers` calls the wakers in it, and that a few `Drop`s give back what they had, which is plain from the code, and tested |
+ | `epoll` and `splice` do what the runtime assumes | Tested against the kernel | `tests/kernel` | – |
+ | No memory leak: after each round of the stress test, as many blocks are live as after the first | Tested, by a counting allocator in the test | `tests/stress` | – |
+diff --git a/SPEC.md b/SPEC.md
+index b232686..58916a3 100644
+--- a/SPEC.md
++++ b/SPEC.md
+@@ -73,7 +73,7 @@ The poll proof alone makes no claim about these, nor about which value a destruc
+ 
+ For sockets the same is `NoEventIsLost`, and the contracts of [Direction](core/src/direction.rt): if an event came after the last `clear`, `wait` refuses to store a waker, so the future tries again. If a waker is stored, the next event gives it back to be woken.
+ 
+-Each wait needs a `Cleared`, which only `clear` in [net.rt](runtime/src/net.rt) gives, and uses it up. So the compiler refuses code that waits for a socket without a `clear` before it, which could take old news, or a new socket, for something that has just happened. That the code looks between the two is plain from its few loops.
++Each wait needs a `Cleared`, which only `now` in [cleared.rt](runtime/src/cleared.rt) gives, and uses it up. A TCP read that took all there was keeps its own for the next read, which waits with it first (E13), and the next `clear` throws away one that is left. So the compiler refuses code that waits for a socket without a `clear` before it, which could take old news, or a new socket, for something that has just happened. That the code looks between the two is plain from its few loops.
+ 
+ *Somebody always looks for events.* A worker has to go to the desk before it sleeps, and also after it has polled 61 times. It takes the seat if it is there, and has to give it back before it polls again. The values that `Shelf` and [Desk](core/src/seat.rt) give see to this order: `Due`, `Tired`, `Ready`, `Asleep` and `Risen` have no `Drop`, and no other crate can make one.
+ 
+@@ -169,6 +169,7 @@ Rattle's own [trusted base](https://github.com/anthropics/rattle/blob/main/docs/
+ | E10 | Events that don't fit in the buffer are reported by the next waits |
+ | E11 | A new connection is news to its listener, whether or not older ones wait. To the socket that connects, so is success and refusal: it can write then |
+ | E12 | A signal is news to a descriptor for signals. [tests/signals](tests/signals/run.sh) tests this one, through the runtime |
++| E13 | A TCP read that takes less than it may has left nothing, and what comes later is news, unless an end, an error or urgent bytes were reported, with `EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR` or `EPOLLPRI`. This is for a socket that only the runtime reads: it isn't true of one whose urgent byte someone takes with `MSG_OOB`, or that has kernel TLS. [tests/edges](tests/edges/src/main.rt) tests this one, through the runtime |
+ 
+ **B. Linux's threads.** Its scheduler is fair in the sense of promise 6. `Thread::unpark` ends the thread's `park`, or its next one, and `Condvar` wakes whoever listened before the notice. Both are the library's, which proves that they are safe, and only tests that they wake.
+ 
+diff --git a/core/src/sources.rt b/core/src/sources.rt
+index c2b9b99..cd61385 100644
+--- a/core/src/sources.rt
++++ b/core/src/sources.rt
+@@ -82,6 +82,13 @@ impl<W> Sources<W> {
+         self.all.remove(id as u128)
+     }
+ 
++    /// Whether this socket is still watched.
++    pub fn has(&self, id: u64) -> bool
++        ensures { result ≡ elim (held id self.now.all) [ Some _ ↦ true | None ↦ false ] }
++    {
++        self.all.has(id as u128)
++    }
++
+     pub fn is_empty(&self) -> bool
+         ensures { result ≡ true → HasNone self.now.all }
+     {
+diff --git a/core/src/table.rt b/core/src/table.rt
+index 94d3b29..b37c85f 100644
+--- a/core/src/table.rt
++++ b/core/src/table.rt
+@@ -59,6 +59,12 @@ impl<V> Table<V> {
+         self.slots[place].as_mut()
+     }
+ 
++    pub fn has(&self, key: u128) -> bool
++        ensures { result ≡ elim (held key self.now) [ Some _ ↦ true | None ↦ false ] }
++    {
++        find(&self.index, key).is_some()
++    }
++
+     pub fn first_key(&self) -> Option<u128>
+         ensures {
+             elim result [
+diff --git a/runtime/proofs/Polls.antt b/runtime/proofs/Polls.antt
+index fa19472..5d4ee8e 100644
+--- a/runtime/proofs/Polls.antt
++++ b/runtime/proofs/Polls.antt
+@@ -6,7 +6,7 @@ mod Polls ⦃this_target : ThisTarget⦄ where
+ from Rattle.rattle_async.crate.needs use
+     join-impl-Future-for-JoinHandle-F-poll-returns-goal, context-impl-Future-for-Scoped-F-poll-returns-goal
+ from Rattle.std.contracts use
+-    collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
++    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+     sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden, string-String-read-Hidden,
+     sync-arc-object-ArcDyn-read-Hidden
+ from Rattle.rattle_async.specs.Results use IsResultOf
+@@ -22,6 +22,7 @@ moved reaches _ _ output same = subst (λ it. IsResultOf reaches it output) same
+ pub join-impl-Future-for-JoinHandle-F-poll-returns {𝓁} :
+     ⦃text : string-String-read-Hidden {𝓁}⦄
+     → ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
++    → ⦃set : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+     → ⦃deque : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+     → ⦃mutex : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
+     → ⦃kept : sync-keyed_mutex-KeyedMutex-kept_invariants-Hidden {𝓁}⦄
+diff --git a/runtime/proofs/Timeouts.antt b/runtime/proofs/Timeouts.antt
+index 20a2c7d..a487bd5 100644
+--- a/runtime/proofs/Timeouts.antt
++++ b/runtime/proofs/Timeouts.antt
+@@ -5,7 +5,7 @@ mod Timeouts ⦃this_target : ThisTarget⦄ where
+ 
+ from Rattle.rattle_async.crate.needs use time-impl-Future-for-Timeout-F-poll-returns-in-Ready-goal
+ from Rattle.std.contracts use
+-    collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
++    collections-btree_map-BTreeMap-read-Hidden, collections-btree_set-BTreeSet-read-Hidden, collections-vec_deque-VecDeque-read-Hidden,
+     string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden, sync-keyed_mutex-KeyedMutex-read-Hidden
+ from RattleGenerated.Prelude use Poll, Ready, ◌≡◌
+ from std.Path use refl, subst
+@@ -22,6 +22,7 @@ moved reaches start seen now result given same is it =
+ pub time-impl-Future-for-Timeout-F-poll-returns-in-Ready {𝓁} :
+     ⦃text : string-String-read-Hidden {𝓁}⦄
+     → ⦃tree : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
++    → ⦃set : collections-btree_set-BTreeSet-read-Hidden {𝓁}⦄
+     → ⦃deque : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+     → ⦃mutex : sync-keyed_mutex-KeyedMutex-read-Hidden {𝓁}⦄
+     → ⦃dyn : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄
+diff --git a/runtime/src/cleared.rt b/runtime/src/cleared.rt
+new file mode 100644
+index 0000000..84d8e09
+--- /dev/null
++++ b/runtime/src/cleared.rt
+@@ -0,0 +1,24 @@
++//! The proof that a side was cleared. It is apart from the rest so that nothing else can make one.
++
++use crate::reactor::Reactor;
++use async_core::sources::Side;
++
++/// This side was cleared. A new socket counts as ready, and so does one with old news. So a wait that nobody cleared for
++/// would end at once, and it needs one of these. Only `now` makes one, and each is good for one wait.
++#[derive(Drop)]
++pub(crate) struct Cleared(Side);
++
++impl Cleared {
++    /// Clears the side.
++    #[partial]
++    pub(crate) fn now(reactor: &Reactor, id: u64, side: Side) -> Cleared {
++        reactor.clear(id, side);
++        Cleared(side)
++    }
++
++    /// Uses it up.
++    pub(crate) fn side(self) -> Side {
++        let Cleared(side) = self;
++        side
++    }
++}
+diff --git a/runtime/src/lib.rt b/runtime/src/lib.rt
+index 603a57a..408f9ba 100644
+--- a/runtime/src/lib.rt
++++ b/runtime/src/lib.rt
+@@ -4,6 +4,7 @@
+ 
+ mod any;
+ pub mod context;
++mod cleared;
+ mod executor;
+ mod join;
+ pub mod net;
+diff --git a/runtime/src/net.rt b/runtime/src/net.rt
+index 10a4d99..928cc05 100644
+--- a/runtime/src/net.rt
++++ b/runtime/src/net.rt
+@@ -1,10 +1,13 @@
+ //! TCP sockets.
+ 
++use crate::cleared::Cleared;
+ use crate::executor::Shared;
+ use crate::reactor::answer;
+ use crate::source::Source;
+ use crate::turns::Begin;
++use async_core::lock::Lock;
+ use async_core::sources::Side;
++use std::cell::HasKey;
+ use std::future::Future;
+ use std::io;
+ use std::net::{self, SocketAddr, SocketAddrV4, SocketAddrV6};
+@@ -21,38 +24,79 @@ const EINPROGRESS: isize = 115;
+ /// More than any system allows. Linux takes its own limit, `net.core.somaxconn`, instead.
+ const MOST_WAITING: u32 = 0x7fff_ffff;
+ 
+-/// This side was cleared. A new socket counts as ready, and so does one with old news. So a wait that nobody cleared for
+-/// would end at once, and it needs one of these. Only `clear` makes one, and each is good for one wait.
++/// What the last read left unused: its `Cleared`, if it took all there was.
+ #[derive(Drop)]
+-pub(crate) struct Cleared(Side);
++struct Unused {
++    cleared: Option<Cleared>,
++}
++
++impl HasKey for Unused {
++    ghost Key = { ⊤ };
++    ghost key = { λ _. tt };
++}
+ 
+ /// A socket that the reactor watches while this lives.
+ pub(crate) struct Watched<S: AsRawFd + Drop> {
+     pub(crate) socket: S,
+     pub(crate) id: u64,
+     pub(crate) shared: Arc<Shared>,
++    /// Whether a read that takes less than it may has taken all there was. So it is for TCP. A Unix socket also stops
++    /// short at a descriptor that was sent, and a device at what it likes.
++    is_tcp: bool,
++    /// If the last read took all there was, the next one waits with this first. Only the side that reads uses it.
++    unused: Lock<Unused>,
+ }
+ 
+ impl<S: AsRawFd + Drop> Watched<S> {
+     #[partial]
+     #[unconfined]
+     pub(crate) fn new(shared: Arc<Shared>, socket: S) -> io::Result<Watched<S>> {
++        Watched::with_kind(shared, socket, false)
++    }
++
++    #[partial]
++    #[unconfined]
++    fn with_kind(shared: Arc<Shared>, socket: S, is_tcp: bool) -> io::Result<Watched<S>> {
+         let id = shared.reactor.register(&socket)?;
+-        Ok(Watched { socket, id, shared })
++        Ok(Watched { socket, id, shared, is_tcp, unused: Lock::new(Unused { cleared: None }) })
++    }
++
++    /// Say this after a read, with the `Cleared` from before it. If the read left room, there is nothing more until the
++    /// next event (E13), and the next read can wait with that. But not if the reactor is unsure: the event that tells of
++    /// an end, or of urgent bytes, may have come already, with the bytes before.
++    #[partial]
++    #[unconfined]
++    pub(crate) fn has_read(&self, cleared: Cleared, count: usize, most: usize) {
++        if self.is_tcp && count > 0 && count < most && !self.shared.reactor.is_unsure(self.id) {
++            self.unused.with(|unused| total_if { ⊤ } panics_only_if { ⊥ } { unused.cleared = Some(cleared); });
++        }
++    }
++
++    /// If the last read took all there was, its `Cleared`, for a wait before the next one. Nothing has been cleared
++    /// since, so news that came after it still counts. A read of no bytes never waits.
++    #[partial]
++    #[unconfined]
++    pub(crate) fn drained(&self, most: usize) -> Option<Cleared> {
++        if most == 0 {
++            return None;
++        }
++        self.unused.with(|unused| total_if { ⊤ } panics_only_if { ⊥ } { unused.cleared.take() })
+     }
+ 
+     /// Say this before each try.
+     #[partial]
+     pub(crate) fn clear(&self, side: Side) -> Cleared {
+-        self.shared.reactor.clear(self.id, side);
+-        Cleared(side)
++        if let Side::Read = side {
++            // News that comes before this no longer counts for a wait with an older one.
++            self.unused.with(|unused| total_if { ⊤ } panics_only_if { ⊥ } { unused.cleared = None; });
++        }
++        Cleared::now(&self.shared.reactor, self.id, side)
+     }
+ 
+     /// Whether it has become ready since that `clear`. If not, the waker is called when it does.
+     #[partial]
+     pub(crate) fn wait(&self, cleared: Cleared, waker: Waker) -> bool {
+-        let Cleared(side) = cleared;
+-        self.shared.reactor.wait(self.id, side, waker)
++        self.shared.reactor.wait(self.id, cleared.side(), waker)
+     }
+ 
+     #[partial]
+@@ -62,8 +106,7 @@ impl<S: AsRawFd + Drop> Watched<S> {
+ 
+     /// Is ready once it has become ready since that `clear`.
+     pub(crate) fn ready(&self, cleared: Cleared) -> Ready<'_> {
+-        let Cleared(side) = cleared;
+-        Ready { shared: &self.shared, id: self.id, side }
++        Ready { shared: &self.shared, id: self.id, side: cleared.side() }
+     }
+ }
+ 
+@@ -143,7 +186,7 @@ impl Source<net::TcpListener> {
+             if !would_block(&result) {
+                 let (stream, address) = result?;
+                 stream.set_nonblocking(true)?;
+-                return Ok((Source(Watched::new(self.0.shared.clone(), stream)?), address));
++                return Ok((Source(Watched::with_kind(self.0.shared.clone(), stream, true)?), address));
+             }
+             self.0.ready(cleared).await;
+         }
+@@ -213,7 +256,7 @@ impl Source<net::TcpStream> {
+     #[unconfined]
+     pub(crate) async fn connect(shared: Arc<Shared>, address: SocketAddr) -> io::Result<TcpStream> {
+         // Linux says that a socket is closed before its first `connect`, so the reactor sees it only after that.
+-        let socket = Watched::new(shared, start_connecting(&address)?)?;
++        let socket = Watched::with_kind(shared, start_connecting(&address)?, true)?;
+         // `connect` has only begun it. As everywhere: clear, then look, then wait.
+         loop {
+             Begin.await;
+diff --git a/runtime/src/reactor.rt b/runtime/src/reactor.rt
+index fb9cb09..a5ac2e7 100644
+--- a/runtime/src/reactor.rt
++++ b/runtime/src/reactor.rt
+@@ -9,6 +9,8 @@ use async_core::sentry::{Post, Resting};
+ use async_core::shelf::{Due, Owed, Ready, Risen, Tired, Turn};
+ use async_core::sources::{Side, Sources};
+ use async_core::timers::{self, Timers};
++use std::cell::HasKey;
++use std::collections::BTreeSet;
+ use std::io::{self, Read, Write};
+ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+ use std::os::linux;
+@@ -20,6 +22,7 @@ use std::time::Instant;
+ const EPOLL_CLOEXEC: u32 = 0x8_0000;
+ 
+ const EPOLLIN: u32 = 1;
++const EPOLLPRI: u32 = 2;
+ const EPOLLOUT: u32 = 4;
+ const EPOLLERR: u32 = 8;
+ const EPOLLHUP: u32 = 0x10;
+@@ -56,10 +59,24 @@ pub(crate) struct Reactor {
+     /// The sockets, in parts by descriptor, so that the threads that use them seldom wait for each other. A socket's
+     /// number is its number in its part, times `PARTS`, plus the part.
+     sources: [Lock<Sources<Waker>>; 16],
++    /// The sockets where a short read may leave something, in parts as `sources`.
++    unsure: [Lock<Unsure>; 16],
+     timers: Lock<Timers<Waker>>,
+     start: Instant,
+ }
+ 
++/// Numbers of sockets that the peer has closed, that have failed, or that have had urgent bytes, at which a read stops
++/// short. Linux says so only once, maybe with the bytes before it.
++#[derive(Drop)]
++struct Unsure {
++    ids: BTreeSet<u64>,
++}
++
++impl HasKey for Unsure {
++    ghost Key = { ⊤ };
++    ghost key = { λ _. tt };
++}
++
+ fn event(flags: u32, id: u64) -> [u8; 12] {
+     let [a, b, c, d] = flags.to_le_bytes();
+     let [e, f, g, h, i, j, k, l] = id.to_le_bytes();
+@@ -96,6 +113,7 @@ impl Reactor {
+             bell,
+             heard,
+             sources: parts(),
++            unsure: none_unsure(),
+             timers: Lock::new(Timers::new()),
+             start: Instant::now(),
+         };
+@@ -127,7 +145,7 @@ impl Reactor {
+             return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+         }
+         let id = local * PARTS + part;
+-        if let Err(error) = self.watch(socket, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, id) {
++        if let Err(error) = self.watch(socket, EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLRDHUP | EPOLLET, id) {
+             let _source = self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id / PARTS) });
+             return Err(error);
+         }
+@@ -139,6 +157,31 @@ impl Reactor {
+     pub(crate) fn deregister<S: AsRawFd>(&self, socket: &S, id: u64) {
+         let _ = linux::epoll_ctl_del(self.epoll.as_raw_fd().cast_unsigned(), 2, socket.as_raw_fd().cast_unsigned());
+         let _source = self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id / PARTS) });
++        self.forget_unsure(id);
++    }
++
++    /// Whether a short read may leave something for which no event comes: an end, an error, or what is behind an urgent byte.
++    #[partial]
++    #[unconfined]
++    pub(crate) fn is_unsure(&self, id: u64) -> bool {
++        self.unsure[(id % PARTS) as usize].with(|unsure| total_if { ⊤ } panics_only_if { ⊥ } { unsure.ids.contains(&id) })
++    }
++
++    #[partial]
++    #[unconfined]
++    fn forget_unsure(&self, id: u64) {
++        self.unsure[(id % PARTS) as usize].with(|unsure| total_if { ⊤ } panics_only_if { ⊥ } { unsure.ids.remove(&id); });
++    }
++
++    /// Say this before `fire`, so that whoever clears after the event sees it.
++    #[partial]
++    #[unconfined]
++    fn note_unsure(&self, id: u64) {
++        self.unsure[(id % PARTS) as usize].with(|unsure| total_if { ⊤ } panics_only_if { ⊥ } { unsure.ids.insert(id); });
++        // Another thread may have dropped the socket since the event came, and then nobody else would remove it.
++        if !self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.has(id / PARTS) }) {
++            self.forget_unsure(id);
++        }
+     }
+ 
+     #[partial]
+@@ -341,7 +384,10 @@ impl Reactor {
+             let _ = (&self.heard).read(&mut bytes);
+             return;
+         }
+-        if flags & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0 {
++        if flags & (EPOLLPRI | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0 {
++            self.note_unsure(id);
++        }
++        if flags & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0 {
+             self.fire(id, Side::Read);
+         }
+         if flags & (EPOLLOUT | EPOLLHUP | EPOLLERR) != 0 {
+@@ -369,6 +415,17 @@ fn parts() -> [Lock<Sources<Waker>>; 16] {
+     [part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part(), part()]
+ }
+ 
++fn none_unsure() -> [Lock<Unsure>; 16] {
++    [
++        no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(), no_unsure(),
++        no_unsure(), no_unsure(), no_unsure(), no_unsure(),
++    ]
++}
++
++fn no_unsure() -> Lock<Unsure> {
++    Lock::new(Unsure { ids: BTreeSet::new() })
++}
++
+ fn part() -> Lock<Sources<Waker>> {
+     Lock::new(Sources::new())
+ }
+diff --git a/runtime/src/source.rt b/runtime/src/source.rt
+index 28d2b92..515138e 100644
+--- a/runtime/src/source.rt
++++ b/runtime/src/source.rt
+@@ -141,9 +141,17 @@ where
+         if may_begin(context).is_pending() {
+             return Poll::Pending;
+         }
++        if let Some(cleared) = watched.drained(buffer.len()) {
++            if !watched.wait(cleared, context.waker().clone()) {
++                return Poll::Pending;
++            }
++        }
+         let cleared = watched.clear(Side::Read);
+         let result = (&watched.socket).read(buffer);
+         if !would_block(&result) {
++            if let Ok(count) = &result {
++                watched.has_read(cleared, *count, buffer.len());
++            }
+             return Poll::Ready(within(result, buffer.len()));
+         }
+         if !watched.wait(cleared, context.waker().clone()) {
+@@ -183,10 +191,16 @@ where
+     ensures { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.new }
+ {
+     loop {
++        if let Some(cleared) = watched.drained(buffer.len()) {
++            watched.ready(cleared).await;
++        }
+         Begin.await;
+         let cleared = watched.clear(Side::Read);
+         let result = (&watched.socket).read(buffer);
+         if !would_block(&result) {
++            if let Ok(count) = &result {
++                watched.has_read(cleared, *count, buffer.len());
++            }
+             return within(result, buffer.len());
+         }
+         watched.ready(cleared).await;
+diff --git a/tests/edges/src/main.rt b/tests/edges/src/main.rt
+index a64b700..809bf36 100644
+--- a/tests/edges/src/main.rt
++++ b/tests/edges/src/main.rt
+@@ -23,6 +23,8 @@ use std::thread;
+ use std::time::{Duration, Instant};
+ use std::vec::Vec;
+ 
++const MSG_OOB: u32 = 1;
++
+ /// The test that runs, and when it began.
+ static NOW: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
+ 
+@@ -908,6 +910,209 @@ fn crowd() {
+     check("a connection is there once connect is ready, and not before", matches!(runtime.run(connects_late(handle)), Ok(Ok(true))));
+ }
+ 
++/// The peer's last bytes and its end are there together before anybody reads, so one event tells of both. `most` is the
++/// buffer's size: less than there is, just that, or more.
++#[partial]
++#[unconfined]
++async fn ends_at_once(handle: Handle, most: usize, is_reset: bool) -> std::io::Result<bool> {
++    let (mut near, mut far) = tcp_pair(handle.clone()).await?;
++    let mut buffer = std::vec![0u8; most];
++    // The first bytes come alone, and are read, so that the socket isn't new.
++    near.write_all(&[1; 3]).await?;
++    let mut first = 0;
++    while first < 3 {
++        first += far.read(&mut buffer).await?;
++    }
++    if is_reset {
++        // What it never read makes Linux reset the connection when it closes.
++        far.write_all(&[9; 5]).await?;
++        handle.sleep(Duration::from_millis(20)).await;
++    }
++    near.write_all(&[2; 10]).await?;
++    drop(near);
++    handle.sleep(Duration::from_millis(50)).await;
++    let mut total = 0;
++    loop {
++        match handle.timeout(Duration::from_secs(2), far.read(&mut buffer)).await {
++            Ok(Ok(0)) => return Ok(!is_reset && total == 10),
++            Ok(Ok(count)) => total += count,
++            Ok(Err(_)) => return Ok(is_reset),
++            // Nobody told it of the end.
++            Err(_) => return Ok(false),
++        }
++    }
++}
++
++/// The end comes only after a read that took all there was.
++#[partial]
++#[unconfined]
++async fn ends_later(handle: Handle) -> std::io::Result<bool> {
++    let (mut near, mut far) = tcp_pair(handle.clone()).await?;
++    let mut buffer = [0u8; 100];
++    near.write_all(&[1; 10]).await?;
++    let first = far.read(&mut buffer).await?;
++    let ending = handle.spawn({
++        let handle = handle.clone();
++        async move {
++            handle.sleep(Duration::from_millis(30)).await;
++            let _ = near.shutdown(net::Shutdown::Write);
++            handle.sleep(Duration::from_millis(200)).await;
++        }
++    });
++    let last = handle.timeout(Duration::from_secs(2), far.read(&mut buffer)).await;
++    let _ = ending.await;
++    Ok(first == 10 && matches!(last, Ok(Ok(0))))
++}
++
++/// Reads that are given up between two messages, before and after the second one comes, lose nothing. Nor does a read that
++/// leaves some for the next, or one by `read_with` in between.
++#[partial]
++#[unconfined]
++async fn given_up(handle: Handle) -> std::io::Result<bool> {
++    let (mut near, mut far) = tcp_pair(handle.clone()).await?;
++    let mut buffer = [0u8; 100];
++    for round in 0..50u8 {
++        near.write_all(&[round; 10]).await?;
++        if !matches!(handle.timeout(Duration::from_secs(2), far.read(&mut buffer)).await, Ok(Ok(10))) || buffer[9] != round {
++            return Ok(false);
++        }
++        if handle.timeout(Duration::from_millis(1), far.read(&mut buffer)).await.is_ok() {
++            return Ok(false);
++        }
++        near.write_all(&[round; 20]).await?;
++        handle.sleep(Duration::from_millis(2)).await;
++        // The event has come, and nobody waits.
++        let mut few = [0u8; 5];
++        let by_hand = handle.timeout(Duration::from_secs(2), far.read_with(|mut socket| socket.read(&mut few))).await;
++        if !matches!(by_hand, Ok(Ok(5))) {
++            return Ok(false);
++        }
++        if !matches!(handle.timeout(Duration::from_secs(2), far.read(&mut buffer[..5])).await, Ok(Ok(5))) {
++            return Ok(false);
++        }
++        if !matches!(handle.timeout(Duration::from_secs(2), far.read(&mut buffer)).await, Ok(Ok(10))) {
++            return Ok(false);
++        }
++    }
++    Ok(true)
++}
++
++/// A read by `read_with` right after one that took all there was, which leaves some for the next.
++#[partial]
++#[unconfined]
++async fn left_by_hand(handle: Handle) -> std::io::Result<bool> {
++    let (mut near, mut far) = tcp_pair(handle.clone()).await?;
++    let mut buffer = [0u8; 100];
++    near.write_all(&[1; 10]).await?;
++    let first = far.read(&mut buffer).await?;
++    near.write_all(&[2; 20]).await?;
++    // The event has come before the call that clears it.
++    handle.sleep(Duration::from_millis(50)).await;
++    let mut few = [0u8; 5];
++    let by_hand = handle.timeout(Duration::from_secs(2), far.read_with(|mut socket| socket.read(&mut few))).await;
++    let rest = handle.timeout(Duration::from_secs(2), far.read(&mut buffer)).await;
++    Ok(first == 10 && matches!(by_hand, Ok(Ok(5))) && matches!(rest, Ok(Ok(15))))
++}
++
++/// A read stops short at urgent bytes, and what is behind them has been reported already.
++#[partial]
++#[unconfined]
++async fn urgent(handle: Handle) -> std::io::Result<bool> {
++    let (mut near, mut far) = tcp_pair(handle.clone()).await?;
++    let mut buffer = [0u8; 100];
++    near.write_all(&[1; 10]).await?;
++    let sent = linux::sendto(near.get().as_raw_fd().cast_unsigned(), &[2], MSG_OOB, None, 0);
++    near.write_all(&[3; 10]).await?;
++    handle.sleep(Duration::from_millis(50)).await;
++    let mut total = 0;
++    while total < 20 {
++        match handle.timeout(Duration::from_secs(2), far.read(&mut buffer)).await {
++            Ok(Ok(count)) if count > 0 => total += count,
++            _ => return Ok(false),
++        }
++    }
++    Ok(sent == 1 && total == 20)
++}
++
++/// A read of no bytes is ready at once, also after one that took all there was.
++#[partial]
++#[unconfined]
++async fn no_bytes(handle: Handle) -> std::io::Result<bool> {
++    let (mut near, mut far) = tcp_pair(handle.clone()).await?;
++    let mut buffer = [0u8; 100];
++    near.write_all(&[1; 10]).await?;
++    let first = far.read(&mut buffer).await?;
++    let empty = handle.timeout(Duration::from_secs(2), far.read(&mut buffer[..0])).await;
++    near.write_all(&[1; 10]).await?;
++    let last = handle.timeout(Duration::from_secs(2), far.read(&mut buffer)).await;
++    Ok(first == 10 && matches!(empty, Ok(Ok(0))) && matches!(last, Ok(Ok(10))))
++}
++
++/// What comes and ends while the other side is being read, on several workers.
++#[partial]
++#[unconfined]
++async fn many_ends(handle: Handle, count: u32) -> u32 {
++    let mut set = handle.set();
++    for number in 0..count {
++        let handle = handle.clone();
++        set.spawn(async move {
++            let Ok((mut near, mut far)) = tcp_pair(handle.clone()).await else { return false };
++            let sending = handle.spawn(async move {
++                for _ in 0..number % 20 {
++                    if near.write_all(&[7; 640]).await.is_err() {
++                        return;
++                    }
++                }
++            });
++            let mut buffer = std::vec![0u8; 4096];
++            let mut total = 0;
++            loop {
++                match handle.timeout(Duration::from_secs(5), far.read(&mut buffer)).await {
++                    Ok(Ok(0)) => break,
++                    Ok(Ok(count)) => total += count,
++                    _ => return false,
++                }
++            }
++            let _ = sending.await;
++            total == (number % 20) as usize * 640
++        });
++    }
++    let mut good = 0;
++    while let Some(outcome) = set.next().await {
++        if matches!(outcome, Ok(true)) {
++            good += 1;
++        }
++    }
++    good
++}
++
++#[partial]
++#[unconfined]
++fn ends() {
++    begin("ends");
++    for threads in [1, 4] {
++        let runtime = start(threads);
++        for most in [4, 10, 100] {
++            let handle = runtime.handle().clone();
++            check("the last bytes and the end that came with them", matches!(runtime.run(ends_at_once(handle, most, false)), Ok(Ok(true))));
++            let handle = runtime.handle().clone();
++            check("a reset", matches!(runtime.run(ends_at_once(handle, most, true)), Ok(Ok(true))));
++        }
++        let handle = runtime.handle().clone();
++        check("an end that comes later", matches!(runtime.run(ends_later(handle)), Ok(Ok(true))));
++        let handle = runtime.handle().clone();
++        check("reads that are given up lose nothing", matches!(runtime.run(given_up(handle)), Ok(Ok(true))));
++        let handle = runtime.handle().clone();
++        check("what a read by hand leaves", matches!(runtime.run(left_by_hand(handle)), Ok(Ok(true))));
++        let handle = runtime.handle().clone();
++        check("what is behind urgent bytes", matches!(runtime.run(urgent(handle)), Ok(Ok(true))));
++        let handle = runtime.handle().clone();
++        check("a read of no bytes", matches!(runtime.run(no_bytes(handle)), Ok(Ok(true))));
++        let handle = runtime.handle().clone();
++        check("many connections end", runtime.run(many_ends(handle, 400)) == Ok(400));
++    }
++}
++
+ /// With an argument, it runs only the tests whose names have it.
+ #[partial]
+ #[unconfined]
+@@ -933,6 +1138,9 @@ fn main() {
+     if runs("sockets") {
+         sockets();
+     }
++    if runs("ends") {
++        ends();
++    }
+     if runs("pipes") {
+         pipes();
+     }
+diff --git a/tests/mutations.py b/tests/mutations.py
+index 32ae01e..ffcdeee 100755
+--- a/tests/mutations.py
++++ b/tests/mutations.py
+@@ -46,7 +46,7 @@ MUTATIONS = [
+      "if count > most { Err(io::Error::from(io::ErrorKind::InvalidData)) } else { Ok(count) }", "Ok(count)"),
+     ("bytes move the wrong way", PIPE, "linux::splice(from, None, to, None, most, NONBLOCK)", "linux::splice(to, None, from, None, most, NONBLOCK)"),
+     ("a wait for a side that nobody cleared", SOURCE, "        let cleared = watched.clear(side);\n",
+-     "        let cleared = crate::net::Cleared(side);\n"),
++     "        let cleared = crate::cleared::Cleared(side);\n"),
+     ("a deadline comes too soon", TICKS, "now + duration as u64 }", "now }"),
+     ("a deadline comes late", TICKS, "if duration >= most - now as u128 { u64::MAX }", "if duration >= 1 << 60 { u64::MAX }"),
+     ("a scoped poll forgets its snapshot", CONTEXT,

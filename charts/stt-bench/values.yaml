@@ -368,14 +368,30 @@ gateways:
       limits:
         cpu: "1"
         memory: 4Gi
-  # One process, one thread, at either pod size.
+  rattle:
+    enabled: true
+    name: stt-rattle-gateway
+    image: rattle
+    replicas: 0
+    port: 9500
+    env:
+      WORKER_THREADS: "1"
+      INFERENCE_HTTP_CLIENTS: "32"
+    resources:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+      limits:
+        cpu: "1"
+        memory: 4Gi
   bloodVein:
     enabled: true
     name: stt-blood-vein-gateway
     image: blood-vein
     replicas: 0
     port: 9400
-    env: {}
+    env:
+      WORKER_THREADS: "1"
     resources:
       requests:
         cpu: "1"

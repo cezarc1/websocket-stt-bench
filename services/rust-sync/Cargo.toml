@@ -15,6 +15,7 @@ name = "stt-rust-sync"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true

@@ -18,6 +18,7 @@ rustSync:stt-rust-sync-gateway:10000
 cpp23UWebsockets:stt-cpp23-uwebsockets-gateway:1500
 ocamlOxcamlEpoll:stt-ocaml-oxcaml-epoll-gateway:9200
 ocamlEpoll:stt-ocaml-epoll-gateway:9300
+rattle:stt-rattle-gateway:9500
 bloodVein:stt-blood-vein-gateway:9400
 javaHelidonNima:stt-java-helidon-nima-gateway:5000
 typescriptBun:stt-typescript-bun-gateway:7000

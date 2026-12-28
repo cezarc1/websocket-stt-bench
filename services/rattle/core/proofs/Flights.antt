@@ -1,0 +1,51 @@
+-- Both are by induction on the history.
+from Rattle.stt_core.specs.Flights use
+    Carries, Event, ExactFrames, History, Moves, NeverTwo, WaitsForEnd, ends, hears, skips, starts
+from Rattle.stt_core.types use Flight
+from RattleGenerated.Prelude use List, [], false, length, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop, drop-append_of_le, drop-length, length-append, take, take-length
+from std.Path use ap, refl, ◌∙◌
+
+waits : (old new : Flight) (later : List Event) → History later old new → old.pending ≡ true → WaitsForEnd later
+unfolding History WaitsForEnd
+waits old new [] _ _ = tt
+waits old new (hears _ ∷ later) (next, step, rest) is = waits next new later rest (grind only (step, is))
+waits old new (starts _ _ _ ∷ later) (next, step, rest) is = absurd (grind only (step, is))
+waits old new (skips ∷ later) (next, step, rest) is = waits next new later rest (grind only (step, is))
+waits old new (ends ∷ later) _ _ = tt
+
+pub never_two : NeverTwo
+unfolding History
+never_two old new oldest newest audio later (next, step, rest) = waits next new later rest (grind only step)
+
+-- `all` is as long as the frames that were heard, and what waits is its end, from the last frame that was sent.
+carries : (old new : Flight) (sent : ℕ) (all : List ℕ) (events : List Event) → History events old new
+    → old.sent ≡ sent → length all ≡ 640 * old.heard → sent ≤ old.heard → old.audio ≡ drop (640 * sent) all
+    → Carries sent all events
+unfolding History Carries
+carries old new sent all [] _ _ _ _ _ = tt
+carries old new sent all (hears frame ∷ later) (next, step, rest) is long fits waits =
+    let short : 640 * sent ≤ length all = grind only (long, fits) in
+    let whole : next.audio ≡ drop (640 * sent) (all ++ frame) =
+        grind only (step, waits, drop-append_of_le (640 * sent) all frame short) in
+    (grind only step, carries next new sent (all ++ frame) later rest (grind only (step, is))
+        (grind only (step, long, length-append all frame)) (grind only (step, fits)) whole)
+carries old new sent all (starts oldest newest audio ∷ later) (next, step, rest) is long fits waits =
+    let end : 640 * newest ≡ length all = grind only (step, long) in
+    let all_of_it : take (640 * newest) all ≡ all = ap (λ n. take n all) end ∙ take-length all in
+    let none_left : drop (640 * newest) all ≡ [] = ap (λ n. drop n all) end ∙ drop-length all in
+    let begin : oldest - 1 ≡ sent = grind only (step, is) in
+    (grind only (step, is), grind only step, grind only end,
+        grind only (step, waits, all_of_it, begin),
+        carries next new newest all later rest (grind only step) (grind only (step, long)) (grind only step)
+            (grind only (step, none_left)))
+carries old new sent all (skips ∷ later) (next, step, rest) is long fits waits =
+    carries next new sent all later rest (grind only (step, is)) (grind only (step, long)) (grind only (step, fits))
+        (grind only (step, waits))
+carries old new sent all (ends ∷ later) (next, step, rest) is long fits waits =
+    carries next new sent all later rest (grind only (step, is)) (grind only (step, long)) (grind only (step, fits))
+        (grind only (step, waits))
+
+pub exact_frames : ExactFrames
+exact_frames start new events sent heard audio history =
+    carries start new 0 [] events history sent (grind only heard) (grind only heard) audio

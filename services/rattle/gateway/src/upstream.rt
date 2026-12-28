@@ -1,0 +1,149 @@
+//! Sends audio to the inference server, over a few HTTP/2 connections that all sessions share.
+
+use crate::config::Config;
+use rattle_async::Handle;
+use rattle_async::net::TcpStream;
+use rattle_h2::client::{Requests, connect};
+use rattle_h2::{Field, Transport};
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use stt_protocol::infer::{Failure, Outcome, read_response};
+
+/// From the first byte that goes out to the last that comes in, with the wait for a connection.
+const TIMEOUT: Duration = Duration::from_millis(2000);
+const LARGEST_RESPONSE: usize = 65_536;
+
+pub struct Upstream {
+    address: SocketAddr,
+    authority: String,
+    cpu_passes: String,
+    places: Vec<Mutex<Place>>,
+}
+
+/// Where the sessions of one share find their connection.
+struct Place {
+    open: Option<Requests>,
+    /// Counts the connections, so that a request can't close a later one than it used.
+    number: u64,
+}
+
+impl Upstream {
+    /// Looks the host up once, since that blocks. If its address changes, the gateway has to be restarted.
+    pub fn new(config: &Config) -> io::Result<Upstream> {
+        let wrong = || io::Error::from(io::ErrorKind::InvalidInput);
+        let rest = config.inference_url.strip_prefix("http://").ok_or_else(wrong)?;
+        let authority = rest.trim_end_matches('/');
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok().ok_or_else(wrong)?),
+            None => (authority, 80u16),
+        };
+        let address = (host, port).to_socket_addrs()?.next().ok_or_else(wrong)?;
+        Ok(Upstream {
+            address,
+            authority: authority.to_string(),
+            cpu_passes: config.settings.cpu_passes.to_string(),
+            places: (0..config.inference_connections).map(|_| Mutex::new(Place { open: None, number: 0 })).collect(),
+        })
+    }
+
+    pub async fn infer(&self, handle: &Handle, session: usize, audio: &[u8]) -> Outcome {
+        let place = &self.places[session % self.places.len()];
+        let mut used = 0;
+        match handle.timeout(TIMEOUT, self.post(handle, place, audio, &mut used)).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // The connection may be dead without a sign of it.
+                abandon(place, used);
+                Err(Failure::timeout())
+            }
+        }
+    }
+
+    async fn post(&self, handle: &Handle, place: &Mutex<Place>, audio: &[u8], used: &mut u64) -> Outcome {
+        let (requests, number) = self.connection(handle, place).await?;
+        *used = number;
+        let length = audio.len().to_string();
+        let fields = [
+            field(":method", "POST"),
+            field(":scheme", "http"),
+            field(":path", "/infer"),
+            field(":authority", &self.authority),
+            field("x-cpu-passes", &self.cpu_passes),
+            field("content-length", &length),
+        ];
+        let Ok((answer, body)) = requests.send(&fields).await else {
+            abandon(place, number);
+            return Err(Failure::connection("inference connection takes no more requests"));
+        };
+        let lost = |_| Failure::connection("inference connection was lost");
+        body.end(audio).await.map_err(lost)?;
+        let (response, mut body) = answer.response().await.map_err(lost)?;
+        let status = response.get(b":status").and_then(|status| std::str::from_utf8(status).ok()?.parse().ok());
+        let mut bytes = Vec::new();
+        while let Some(part) = body.next().await.map_err(lost)? {
+            if bytes.len() + part.len() > LARGEST_RESPONSE {
+                return Err(Failure::connection("inference response is too long"));
+            }
+            bytes.extend_from_slice(&part);
+        }
+        read_response(status.unwrap_or(0), &bytes, audio.len())
+    }
+
+    /// The connection in this place, or a new one. Two sessions that find it empty may both connect, and then one
+    /// connection ends with its request.
+    async fn connection(&self, handle: &Handle, place: &Mutex<Place>) -> Result<(Requests, u64), Failure> {
+        {
+            let place = place.lock().unwrap();
+            if let Some(requests) = &place.open {
+                if !requests.is_over() {
+                    return Ok((requests.clone(), place.number));
+                }
+            }
+        }
+        let refused = |_| Failure::connection("can't connect to inference");
+        let stream = handle.connect(self.address).await.map_err(refused)?;
+        stream.get().set_nodelay(true).map_err(refused)?;
+        let (requests, connection) = connect(Socket(stream));
+        handle.spawn(connection.run());
+        let mut place = place.lock().unwrap();
+        place.number += 1;
+        place.open = Some(requests.clone());
+        Ok((requests, place.number))
+    }
+}
+
+/// Lets the next request open another connection. The requests that still use this one keep it.
+fn abandon(place: &Mutex<Place>, number: u64) {
+    let mut place = place.lock().unwrap();
+    if place.number == number {
+        place.open = None;
+    }
+}
+
+fn field(name: &str, value: &str) -> Field {
+    Field { name: name.as_bytes().to_vec(), value: value.as_bytes().to_vec() }
+}
+
+struct Socket(TcpStream);
+
+impl Transport for Socket {
+    fn poll_read(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_read(context, buffer)
+    }
+
+    fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_write(context, bytes)
+    }
+
+    fn poll_flush(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    /// Dropping the socket closes it.
+    fn poll_close(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}

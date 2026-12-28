@@ -38,24 +38,33 @@ So, how many concurrent clients can we serve before we violate our SLO?
 
 No surprise here that the concurrency model matters. And at least for this workload, it seems to matter *a lot*.
 
-This is what I got out of the agents in late 2026. How much of that is the language, the runtime, the choice of libraries or the agents' ability to use them? Well, I'll leave it up to the reader to tease that apart ;-)
+This is what I got out of the agents in late 2026 anyway. Now, how much of that is the language, the runtime, the choice of libraries or the agents' ability to use them? Well, I'll leave it up to the reader to tease that apart ;-)
 
 FYI, I'm suspicious of that C++ number. I suspect a strong, human, C++ engineer could probably squeeze more out of it, at least for now.
 
-## Should we rewrite our OCaml server in Rust?
+## What's an agent-written event loop?
 
-Going from OCaml + Async to Rust + Tokio buys us ~25% more capacity. Pretty good!
+Just as a quick refresher, an event loop waits for something to happen, handles it and repeats. For our workload, this might mean accepting a new WebSocket connection, reading an incoming audio frame or sending a batch of audio off for inference when a timer fires.
 
-But what if we stayed in OCaml and had the agent write the event loop too?
+Python's `asyncio` and Rust's Tokio already provide event loops. So why bother writing our own?
+
+Well, a general-purpose runtime like Tokio keeps track of what each task is waiting for (a DB query, a WebSocket message, etc.) and wakes it up when the data arrives.
+
+But what if we had the agents [write that part too](docs/RESULTS.md#the-styles-and-why-the-agent-written-loop-wins)?
+
+Turns out we can eke out a bit of performance ;-)
+
+For our fastest OCaml and Rust servers, the agents wrote an event loop specifically for this STT workload. When Linux (`epoll`) tells us a client socket is readable, we already know what to do. Just call the WebSocket reader directly. No need to wake up a task first.
+
+Why might this matter? @ 500K audio frames per second, even a little bookkeeping adds up.
+
+Of course, now we also have our own timer queue for the agents to test and maintain. [No such thing as a free lunch](https://cezarcocu.com/blog/will-abstractions-survive/) :-)
 
 ![Agent-written event loops handled 64% more streams in OCaml 5.4.1, 54% more in Rust 1.95.0 and 50% more in OxCaml 5.2.0+ox than the corresponding async implementations.](docs/async-vs-event-loop.png)
-
-**~64% more capacity and we still have a garbage collector!** [So where's the time going?](docs/RESULTS.md#the-styles-and-why-the-agent-written-loop-wins)
 
 ## Rust vs. Python
 
 The agents wrote just **[20 more lines of Rust than Python](docs/RESULTS.md#lines-of-code)** (617 vs 597). On one vCPU, [our tuned Rust + Tokio server](services/rust-axum/BENCHMARK.md) handled **4.35× as many streams** as Python + FastAPI (7,400 vs 1,700).
-
 
 Ok, but which session loop would you rather read, [the Rust one](services/rust-axum/src/session.rs) or [the Python one](services/python-fastapi/app/session.py)?
 
@@ -75,7 +84,7 @@ We assume we can scale horizontally without limit by adding replicas. Here we me
 
 These are exploratory results from one machine (Intel i9-13900F). I'd treat differences under **10%** as ties.
 
-### Concurrent streams across all 14 servers
+### Concurrent streams across all 15 servers
 
 Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest load that passed twice.
 
@@ -90,6 +99,7 @@ Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest l
 | [TypeScript 6.0.3 / Bun 1.3.13](services/typescript-bun)           | event loop callbacks       |      5,900 | not measured |           932 |
 | [OCaml 5.4.1 / Async](services/ocaml-websocket-async)              | async tasks                |     5,900† |            — |         1,039 |
 | [Go 1.26.10 / `net/http`](services/go-nethttp)                     | goroutines                 |     5,700† |       6,900† |           802 |
+| [Rattle / rattle-async](services/rattle)‡                          | async tasks                |      4,900 | not measured |           939 |
 | [Java 25.0.3+9 / Helidon Níma](services/java-helidon-nima)         | virtual threads            |     3,700† |       7,200† |         1,013 |
 | [Scala 3.3.7 / Pekko](services/scala-pekko)                        | actors                     |      2,000 |        2,800 |           846 |
 | [Python 3.15.2t free-threaded / FastAPI](services/python-fastapi)  | async tasks                |      1,700 |        3,000 |           597 |
@@ -99,6 +109,7 @@ Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest l
 - **≥** The server passed once at this load before the load generator hit its limit.
 - **—** The event loop or scheduler runs on a single thread.
 - **†** The server ran with a [tuned deployment setting](docs/RESULTS.md#the-rows-that-depend-on-a-setting).
+- **‡** Added on December 28, after the charts. [What its proofs cover, and what they don't](docs/RESULTS.md#rattle-the-one-with-proofs).
 
 ### What counts as a pass?
 
@@ -130,7 +141,7 @@ docker compose --profile single --profile loadgen down
 ## To do
 
 - [ ] Give the agents the same small change in each language. Measure elapsed time, CPU time and attempts until tests pass. Track initial builds separately from incremental edits.
-- [ ] Add [Rattle](https://github.com/anthropics/rattle). Anthropic released it as a research preview to explore formal verification as agents write more of the code.
+- [ ] Add [Rattle](services/rattle) to the charts, and measure it on 2 vCPUs.
 - [ ] Add [Blood](https://github.com/anomalyco/blood). I'm curious how much time its incremental checks and selective test runs would save here.
 
 ---

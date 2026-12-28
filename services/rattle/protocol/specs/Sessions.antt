@@ -1,0 +1,66 @@
+-- The two rules, for every sequence of calls of a session's public functions.
+from Rattle.stt_core.types use Request
+from Rattle.stt_core.specs.Flights use Moves, ends
+from Rattle.stt_protocol.types use session-Session, session-Settings as Settings
+from Rattle.stt_protocol.specs.Rules use Fresh, GoesOn, Listens, Sends, Waits
+from RattleGenerated.Prelude use List, None, [], length, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop
+
+-- A call that can change a session. The frames are those that the session kept in that call.
+pub data Call : Type 0 where
+  -- `receive`, `wrote` or `fail`.
+  listens : (now : ℕ) (frames : List (List ℕ)) → Call
+  -- `elapse`, when it gives a request.
+  sends : (now : ℕ) (request : Request) (frames : List (List ℕ)) → Call
+  -- `elapse`, when it gives none.
+  waits : (now : ℕ) → Call
+  -- `reply`.
+  replies : Call
+
+-- The contracts in `src/session.rt` state each function with this, so the rules below are about the real ones.
+abbrev pub Does : Call → (old new : session-Session) → Type 0
+Does (listens now frames) old new = Listens now frames old new
+Does (sends now request frames) old new = Sends now request frames old new
+Does (waits now) old new = Waits now old new
+Does replies old new =
+    Moves ends old.flight new.flight × (new.sent ≡ None) × (new.stage ≡ old.stage) × (new.flush_due ≡ old.flush_due)
+    × (new.settings ≡ old.settings) × (new.phase ≡ old.phase) × (new.partial_message ≡ old.partial_message)
+
+unfoldable pub Run : List Call → (old new : session-Session) → Type 0
+Run [] old new = new ≡ old
+Run (call ∷ later) old new = (next : session-Session) × Does call old next × Run later next new
+
+-- No request comes before the next `reply`.
+unfoldable pub WaitsForReply : List Call → Type 0
+WaitsForReply [] = ⊤
+WaitsForReply (listens _ _ ∷ later) = WaitsForReply later
+WaitsForReply (sends _ _ _ ∷ _) = ⊥
+WaitsForReply (waits _ ∷ later) = WaitsForReply later
+WaitsForReply (replies ∷ _) = ⊤
+
+-- Frames laid end to end.
+unfoldable pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (frame ∷ later) = frame ++ joined later
+
+-- `kept` is the audio of every frame that was kept before these calls, end to end, and `sent` the last frame that went
+-- out. A request takes all frames after that one, at least one, and has just their audio.
+unfoldable pub Exact : (kept : List ℕ) (sent : ℕ) → List Call → Type 0
+Exact _ _ [] = ⊤
+Exact kept sent (listens _ frames ∷ later) = Exact (kept ++ joined frames) sent later
+Exact kept sent (sends _ request frames ∷ later) =
+    (request.batch.oldest ≡ sent + 1) × (request.batch.oldest ≤ request.batch.newest)
+    × (640 * request.batch.newest ≡ length kept) × (request.audio ≡ drop (640 * (request.batch.oldest - 1)) kept)
+    × Exact (kept ++ joined frames) request.batch.newest later
+Exact kept sent (waits _ ∷ later) = Exact kept sent later
+Exact kept sent (replies ∷ later) = Exact kept sent later
+
+-- Rule 1.
+abbrev pub OneAtATime : Type 0
+OneAtATime = (old new : session-Session) (now : ℕ) (request : Request) (frames : List (List ℕ)) (later : List Call)
+    → Run (sends now request frames ∷ later) old new → WaitsForReply later
+
+-- Rule 2.
+abbrev pub ExactlyItsFrames : Type 0
+ExactlyItsFrames = (settings : Settings) (phase : ℕ) (start new : session-Session) (calls : List Call)
+    → Fresh settings phase start → Run calls start new → Exact [] 0 calls

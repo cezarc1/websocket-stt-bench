@@ -1,0 +1,58 @@
+//! The STT gateway: `/ws/stt` and `/health` on one port.
+
+#![dialect(Rust)]
+
+mod config;
+mod connection;
+mod upstream;
+
+use config::Config;
+use rattle_async::{Handle, Runtime};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use upstream::Upstream;
+
+fn main() {
+    let config = Config::from_env();
+    let upstream = match Upstream::new(&config) {
+        Ok(upstream) => Arc::new(upstream),
+        Err(error) => fail(&format!("bad INFERENCE_URL {}: {error}", config.inference_url)),
+    };
+    let runtime = match Runtime::new(config.worker_threads) {
+        Ok(runtime) => runtime,
+        Err(error) => fail(&format!("can't start the runtime: {error}")),
+    };
+    let handle = runtime.handle().clone();
+    match runtime.run(serve(handle, config, upstream)) {
+        Ok(Err(error)) => fail(&format!("can't listen: {error}")),
+        _ => fail("the server ended"),
+    }
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(1)
+}
+
+async fn serve(handle: Handle, config: Config, upstream: Arc<Upstream>) -> io::Result<()> {
+    let mut listener = handle.listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, config.port)))?;
+    println!("rattle gateway listening on 0.0.0.0:{}", config.port);
+    let mut phases = config::Phases::new(config.phase_jitter_us);
+    let mut number = 0;
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let task = connection::run(handle.clone(), upstream.clone(), stream, config.settings, phases.next(), number);
+                handle.spawn(task);
+                number += 1;
+            }
+            // Such as too many open files, which passes when a session ends.
+            Err(error) => {
+                eprintln!("accept: {error}");
+                handle.sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}

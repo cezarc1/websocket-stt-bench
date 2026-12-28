@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use mio::{Poll, Waker};
 
+use crate::audio::AudioBuf;
 use crate::config::Config;
 use crate::protocol::InferResponse;
 
@@ -20,7 +21,7 @@ pub(crate) enum Cmd {
         owner: usize,
         /// Echoed in [`Done`] so a result landing after a local timeout is discarded.
         tag: u64,
-        body: Vec<u8>,
+        audio: AudioBuf,
         cpu_passes: u32,
     },
     Abort {
@@ -28,7 +29,13 @@ pub(crate) enum Cmd {
     },
 }
 
-pub(crate) type Done = (usize, u64, Result<InferResponse, InferError>);
+pub(crate) struct Done {
+    pub(crate) owner: usize,
+    pub(crate) tag: u64,
+    pub(crate) result: Result<InferResponse, InferError>,
+    /// The batch's buffer, handed back for reuse.
+    pub(crate) audio: AudioBuf,
+}
 
 /// Commands queue without waking thread B; the loop calls [`InferHandle::wake`] once per pass.
 pub(crate) struct InferHandle {
@@ -38,11 +45,11 @@ pub(crate) struct InferHandle {
 }
 
 impl InferHandle {
-    pub(crate) fn submit(&mut self, owner: usize, tag: u64, body: Vec<u8>, cpu_passes: u32) {
+    pub(crate) fn submit(&mut self, owner: usize, tag: u64, audio: AudioBuf, cpu_passes: u32) {
         let _ = self.tx.send(Cmd::Submit {
             owner,
             tag,
-            body,
+            audio,
             cpu_passes,
         });
         self.queued = true;
@@ -69,6 +76,7 @@ pub(crate) fn spawn(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
 
+    slot::check_head_fits(&config);
     let poll = Poll::new()?;
     let b_waker = Waker::new(poll.registry(), pool::B_WAKE)?;
 

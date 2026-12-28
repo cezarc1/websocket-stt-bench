@@ -262,3 +262,30 @@ alcotest = "1.9.0"
 [containers.ocaml_stock]
 opam_debian_12 = "ocaml/opam:debian-12-ocaml-5.4@sha256:32b5cf76c63c12391c01c177a03a3ea8dbc1b53272e64da36e8493d7a09d7530"
 debian_slim = "debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
+
+[rattle]
+# docker/rattle.Dockerfile, services/rattle/.bazelversion and
+# services/rattle/MODULE.bazel repeat these, and nothing checks that they
+# agree. Rattle has no releases, so its version is a commit. The compiler,
+# which also checks the proof, is a third party's unsigned build of that
+# commit, held by its checksum.
+commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+compiler_url = "https://github.com/CS21B043/rattle-bench/releases/download/rattle-3237c1496/rattle-3237c1496-x86_64-linux.tar.zst"
+compiler_sha256 = "05c736b843a8db2713e532f3c047bb35ba4d3f7d05e24341dc5c36dc4b74af8d"
+# The `rattle` in that archive, to compare with other bootstraps.
+compiler_executable_sha256 = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+bazelisk = "1.31.0"
+bazelisk_sha256 = "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+bazel = "9.3.1"
+bazel_sha256 = "7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c"
+# Rattle's build rules need it to load.
+rust = "nightly-2026-08-15"
+
+[rattle.dependencies]
+rattlewire = "3600c892e5b8a398b624a0a30703167dcc5c8652"
+rattle_async = "b3e9dbb2e6fc472162be2df2112baa20f6716a5a" # with rattle-async-skip-empty-read.patch in services/rattle/patches, and on a Mac also rosetta-epoll-delete.patch
+rattle_h2 = "b1a559c449aa892f3f2f8d2b3c90b0bc77afbf9d" # with rattle-h2-no-self-wake.patch in services/rattle/patches
+rattle_transport = "ae14c39e2d4f3d3bde0e6ab04fcce929b25b9eb4"
+
+[containers.rattle]
+debian_slim = "debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"

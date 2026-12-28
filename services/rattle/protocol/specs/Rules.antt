@@ -1,0 +1,98 @@
+-- What a session's functions may do, in the events of `core/specs/Flights.antt`.
+from Rattle.stt_protocol.types use session-Session, session-Settings as Settings, Closing, Http, Streaming
+from Rattle.stt_core.types use Flight, Request
+from Rattle.stt_core.specs.Flights use Moves, hears, starts
+from Rattle.wire_core.specs use Body, opByte
+from RattleGenerated.Prelude use
+    List, None, Some, [], false, length, true, ℕ, ◌⊎◌, ◌∷◌, ◌+◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌
+
+-- These frames came, one after the other, and nothing else: no request began, and none was called over.
+unfoldable pub Hears : (frames : List (List ℕ)) (old new : Flight) → Type 0
+Hears [] old new = new ≡ old
+Hears (frame ∷ later) old new = (next : Flight) × Moves (hears frame) old next × Hears later next new
+
+-- A session that streams goes on or closes, and one that closes stays closed. Its settings stay.
+abbrev pub GoesOn : (old new : session-Session) → Type 0
+GoesOn old new =
+    (old.stage ≡ Streaming → (new.stage ≡ Streaming) ⊎ (new.stage ≡ Closing))
+    × (old.stage ≡ Closing → new.stage ≡ Closing)
+    × (new.settings ≡ old.settings) × (new.phase ≡ old.phase)
+
+-- The first flush is an interval and the phase after the `start`, and from then on its time stays.
+abbrev pub KeepsTime : (old new : session-Session) (now : ℕ) → Type 0
+KeepsTime old new now =
+    (old.stage ≡ Streaming → new.stage ≡ Streaming → new.flush_due ≡ old.flush_due)
+    × (old.stage ≢ Streaming → new.stage ≡ Streaming
+        → new.flush_due ≡ now + old.settings.flush_interval + old.phase)
+
+-- What the bytes from the peer can do.
+abbrev pub Listens : (now : ℕ) (frames : List (List ℕ)) (old new : session-Session) → Type 0
+Listens now frames old new =
+    Hears frames old.flight new.flight × (new.sent ≡ old.sent) × GoesOn old new × KeepsTime old new now
+
+-- `Listens`, for some frames.
+unfoldable pub Quiet : (old new : session-Session) (now : ℕ) → Type 0
+Quiet old new now = (frames : List (List ℕ)) × Listens now frames old new
+
+-- Nothing that the rules speak of changes. The input, the output and when the session gives up on its peer may.
+abbrev pub Same : (old new : session-Session) → Type 0
+Same old new =
+    (new.flight ≡ old.flight) × (new.sent ≡ old.sent) × (new.stage ≡ old.stage) × (new.flush_due ≡ old.flush_due)
+    × (new.settings ≡ old.settings) × (new.phase ≡ old.phase) × (new.partial_message ≡ old.partial_message)
+
+-- As `Same`, but the session may have moved to a stage in which it doesn't stream.
+abbrev pub Still : (old new : session-Session) → Type 0
+Still old new =
+    (new.flight ≡ old.flight) × (new.sent ≡ old.sent) × (new.flush_due ≡ old.flush_due)
+    × ((new.stage ≡ old.stage) ⊎ ((new.stage ≢ Streaming) × (old.stage ≡ Http)) ⊎ (new.stage ≡ Closing))
+    × (old.stage ≡ Closing → new.stage ≡ Closing) × (new.settings ≡ old.settings) × (new.phase ≡ old.phase)
+
+-- The flush is due.
+abbrev pub IsDue : session-Session → (now : ℕ) → Type 0
+IsDue old now = (old.stage ≡ Streaming) × (old.flush_due ≤ now)
+
+-- The next flush is the first later than `now` that is a whole number of intervals after the one that was due.
+abbrev pub OnGrid : (old new : session-Session) → (now : ℕ) → Type 0
+OnGrid old new now =
+    ((count : ℕ) × (new.flush_due ≡ old.flush_due + count * old.settings.flush_interval))
+    × (now < new.flush_due) × (new.flush_due ≤ now + old.settings.flush_interval)
+
+-- A request begins, and then these frames may come, which had to wait for room. The session keeps the request's numbers.
+abbrev pub Sends : (now : ℕ) → Request → (frames : List (List ℕ)) → (old new : session-Session) → Type 0
+Sends now request frames old new =
+    IsDue old now × (new.stage ≡ Streaming → OnGrid old new now) × GoesOn old new
+    × ((next : Flight) × Moves (starts request.batch.oldest request.batch.newest request.audio) old.flight next
+        × Hears frames next new.flight)
+    × ((sent : _) × (new.sent ≡ Some sent) × (sent.batch ≡ request.batch) × (sent.bytes ≡ length request.audio))
+
+-- No request begins. If the flush isn't due, nothing changes at all. If it is, there is a reason, and only its time moves.
+abbrev pub Waits : (now : ℕ) → (old new : session-Session) → Type 0
+Waits now old new =
+    ((IsDue old now → ⊥) × (new ≡ old))
+    ⊎ (IsDue old now × OnGrid old new now × ((old.flight.pending ≡ true) ⊎ (old.flight.sent ≡ old.flight.heard))
+        × Same old (record new { flush_due = old.flush_due })
+        × (new.input ≡ old.input) × (new.output ≡ old.output) × (new.give_up ≡ old.give_up))
+
+abbrev pub Fresh : Settings → (phase : ℕ) → session-Session → Type 0
+Fresh settings phase new =
+    (new.stage ≡ Http) × (new.settings ≡ settings) × (new.phase ≡ phase) × (new.partial_message ≡ None)
+    × (new.flight.pending ≡ false) × (new.flight.sent ≡ 0) × (new.flight.heard ≡ 0) × (new.flight.audio ≡ [])
+
+-- These bytes begin with a whole WebSocket frame, which ends at `end`: a masked binary message that isn't split, whose
+-- 640 bytes are `payload` once the mask is off.
+abbrev pub AudioFrame : (bytes : List ℕ) (end : ℕ) (payload : List ℕ) → Type 0
+AudioFrame bytes end payload = (opByte bytes ≡ 130) × Body bytes end payload × (length payload ≡ 640)
+
+-- One more frame fits.
+abbrev pub HasRoom : session-Session → Type 0
+HasRoom old = (old.flight.heard < old.flight.sent + 1000) × (old.flight.heard + 1 < 2 ^ 64)
+
+-- The session streams, isn't in the middle of a split message, and has room for a frame.
+abbrev pub Fits : session-Session → Type 0
+Fits old = (old.stage ≡ Streaming) × (old.partial_message ≡ None) × HasRoom old
+
+-- The session kept this frame, and is as ready for the next one as before.
+abbrev pub Keeps : (frame : List ℕ) (old new : session-Session) → Type 0
+Keeps frame old new =
+    Moves (hears frame) old.flight new.flight × (new.stage ≡ old.stage) × (new.flush_due ≡ old.flush_due)
+    × (new.partial_message ≡ old.partial_message)
