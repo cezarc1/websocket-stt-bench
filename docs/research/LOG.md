@@ -1920,3 +1920,13 @@ Results of what was still running in the 21:25 entry above.
 - **Not a sign that the proofs are free.** At 5,000 the added p50 was 39 and 43 ms for `rattle-hc-2`, 48 and 52 ms here. The two ran hours apart, so the side-by-side comparison decides, by the rule in the entry before this one.
 - **Not eligible for publication,** like every other run here: pods from outside the benchmark were on the node.
 - **Source:** `results/homelab/v2/rattle-hc-3` (local).
+
+### 2026-12-28 08:10 — Rattle: three suspects for the cost of the repair, and what each predicts
+
+- **State:** two of the comparison's three turns are done. `rattle-hc-2` is worse than `rattle-hc-1` in 6 of 6 pairs. The rule decides after the third. This is written before that.
+- **A gap in the entry above:** `rattle-hc-1` and `rattle-hc-2` differ in more than the repair. `rattle-hc-2` is also compiled with `const_eval`, and is without the Rosetta patch, which only acts when a socket closes. So the comparison is of two images, not of one change.
+- **Suspect 1, a lost token.** Found by reading the code. In `rattle-hc-1` a flag says that the last read took all there was, and it stays until the next read. In `rattle-hc-2` the wait takes the token out. If that wait is given up, the token is gone, and the next read goes to the kernel for nothing. The connection's loop gives up a read whenever a write, a flush or a reply comes first, and the driver of the inference link does on every poll that isn't about news. *Predicts: more `read` calls per audio frame in `rattle-hc-2`, by 0.05 or more.*
+- **Suspect 2, the lock.** *Predicts: as many `read` calls per frame, and more of the server's own time in the lock and in `drained`, `clear` and `has_read`.*
+- **Suspect 3, `const_eval`.** *Predicts: as many `read` calls per frame, and a difference spread over code that the repair didn't touch.*
+- *My guess: suspect 1 shows in the count (65%), and explains at least half of the difference in CPU per frame (45%).*
+- **Test:** if the rule says that `rattle-hc-2` is slower, `profile_server.sh` on both images at 5,000 streams, in one turn. It has a profiler attached, so it is no evidence of capacity.
