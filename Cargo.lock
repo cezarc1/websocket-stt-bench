@@ -1409,6 +1409,7 @@ dependencies = [
 name = "stt-rust-sync"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mio",
  "rand 0.10.1",
  "serde",

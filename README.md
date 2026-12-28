@@ -8,19 +8,25 @@ I did read the code (mostly), but I tried to stay out of the way and let the age
 
 ## How it works
 
-We swap out the **WebSocket server** in the middle for each implementation below. After each run, [`stt-eval`](loadgen/rust/src/bin/stt-eval.rs) checks for lost audio, incorrect transcripts and [SLO violations](docs/METHODOLOGY.md#the-slo-what-passing-means).
+We swap out the **WebSocket server** in the middle for each implementation below. After each run, [`stt-eval`](loadgen/rust/src/bin/stt-eval.rs) checks for lost audio, incorrect transcripts and [SLO violations](docs/METHODOLOGY.md#the-slo-what-passing-means) and validates the run.
 
 ```mermaid
 flowchart LR
-    clients[Simulated clients] -->|Audio every 20 ms| server["`WebSocket server
+    clients[Simulated clients] -->|Binary audio every 20 ms| server["`WebSocket server
     (under test)`"]
     server -->|One batch per second| inference[Simulated speech-to-text inference server]
-    inference -->|Transcript| server
-    server -->|Partial transcript| clients
+    inference -->|JSON response| server
+    server -->|Partial transcript as JSON| clients
     style server fill:#dbeafe,stroke:#2563eb,stroke-width:3px,color:#0f172a
 ```
 
-How many concurrent clients can we serve before we violate our SLO?
+For some sense of scale, @ 10K concurrent WebSocket connections we're receiving 500K audio frames per second. At 640 bytes per frame, that's **320 MB/s** in and **320 MB/s** out to the inference server.
+
+Every second we also have ~10K JSON responses to parse and ~10K partial transcripts to serialize.
+
+On one vCPU that leaves us just **2 microseconds of CPU time per frame** on average.
+
+So, how many concurrent clients can we serve before we violate our SLO?
 
 ![Bars show concurrent streams on 1 vCPU, colored by how each server handles a session. Dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled 11,400 streams on 1 vCPU. OCaml 5.4.1 and OxCaml 5.2.0+ox shared a custom epoll loop and handled 9,700 and 9,600 streams respectively. C++23 with uWebSockets handled 8,700.](docs/capacity-by-vcpu.png)
 
@@ -28,28 +34,37 @@ How many concurrent clients can we serve before we violate our SLO?
 
 ![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and 11,400 in 948 lines with mio.](docs/loc-vs-capacity.png)
 
-We compiled the top six ahead of time. **Half of them have a garbage collector.** And there's TypeScript?!, neck and neck with OCaml + Async and Go!
-
 ## How I'd read these charts
 
-This is what I got out of the agents in late 2026. How much of that is the language and how much is the agents' ability to use it? Well I will leave it up to the reader to tease that apart ;-).
+No surprise here that the concurrency model matters. And at least for this workload, it seems to matter *a lot*.
 
-FYI: I'm suspicious of that C++ number. A good C++ engineer could probably squeeze more perf out of it.*
+This is what I got out of the agents in late 2026 anyway. Now, how much of that is the language, the runtime, the choice of libraries or the agents' ability to use them? Well, I'll leave it up to the reader to tease that apart ;-)
 
-## Should we rewrite our OCaml server in Rust?
+FYI, I'm suspicious of that C++ number. I suspect a strong, human, C++ engineer could probably squeeze more out of it, at least for now.
 
-Going from OCaml + Async to Rust + Tokio buys us ~25% more capacity. Pretty good!
+## What's an agent-written event loop?
 
-But what if we stayed in OCaml and had the agent write the event loop too?
+Just as a quick refresher, an event loop waits for something to happen, handles it and repeats. For our workload, this might mean accepting a new WebSocket connection, reading an incoming audio frame or sending a batch of audio off for inference when a timer fires.
+
+Python's `asyncio` and Rust's Tokio already provide event loops. So why bother writing our own?
+
+Well, a general-purpose runtime like Tokio keeps track of what each task is waiting for (a DB query, a WebSocket message, etc.) and wakes it up when the data arrives.
+
+But what if we had the agents [write that part too](docs/RESULTS.md#the-styles-and-why-the-agent-written-loop-wins)?
+
+Turns out we can eke out a bit of performance ;-)
+
+For our fastest OCaml and Rust servers, the agents wrote an event loop specifically for this STT workload. When Linux (`epoll`) tells us a client socket is readable, we already know what to do. Just call the WebSocket reader directly. No need to wake up a task first.
+
+Why might this matter? @ 500K audio frames per second, even a little bookkeeping adds up.
+
+Of course, now we also have our own timer queue for the agents to test and maintain. [No such thing as a free lunch](https://cezarcocu.com/blog/will-abstractions-survive/) :-)
 
 ![Agent-written event loops handled 64% more streams in OCaml 5.4.1, 54% more in Rust 1.95.0 and 50% more in OxCaml 5.2.0+ox than the corresponding async implementations.](docs/async-vs-event-loop.png)
-
-**~64% more capacity and we still have a garbage collector!** [So where's the time going?](docs/RESULTS.md#the-styles-and-why-the-agent-written-loop-wins)
 
 ## Rust vs. Python
 
 The agents wrote just **[20 more lines of Rust than Python](docs/RESULTS.md#lines-of-code)** (617 vs 597). On one vCPU, [our tuned Rust + Tokio server](services/rust-axum/BENCHMARK.md) handled **4.35× as many streams** as Python + FastAPI (7,400 vs 1,700).
-
 
 Ok, but which session loop would you rather read, [the Rust one](services/rust-axum/src/session.rs) or [the Python one](services/python-fastapi/app/session.py)?
 

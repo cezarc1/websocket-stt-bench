@@ -7,6 +7,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
+use crate::audio::AudioBuf;
 use crate::config::{
     Config, FRAME_BYTES, INFERENCE_TIMEOUT, REASON_BAD_FRAME_SIZE, REASON_NEED_START,
     REASON_TEXT_AFTER_START,
@@ -15,6 +16,7 @@ use crate::edge::ShortReadStream;
 use crate::http::{self, Route};
 use crate::inference::InferError;
 use crate::protocol::{ERROR_TYPE, ErrorMessage, InferResponse, PARTIAL_TYPE, PartialMessage};
+use crate::socket::Socket;
 
 pub enum Outcome {
     Keep,
@@ -30,7 +32,7 @@ pub enum Tick {
 /// Holds several 646-byte frames; tungstenite zero-fills the spare capacity before every read.
 const READ_BUFFER_BYTES: usize = 4096;
 
-type Ws = WebSocket<ShortReadStream<TcpStream>>;
+type Ws = WebSocket<ShortReadStream<Socket>>;
 
 pub fn ws_token(id: usize) -> Token {
     Token(id)
@@ -70,7 +72,7 @@ pub struct Conn {
     started: bool,
     ws_writable: bool,
     pending: Option<Pending>,
-    pcm: Vec<u8>,
+    audio: AudioBuf,
     meta: Vec<FrameMeta>,
     json: Vec<u8>,
     seq: u64,
@@ -94,16 +96,12 @@ impl Conn {
             started: false,
             ws_writable: false,
             pending: None,
-            pcm: Vec::with_capacity(64 * FRAME_BYTES),
+            audio: AudioBuf::new(),
             meta: Vec::with_capacity(64),
             json: Vec::with_capacity(512),
             seq: 0,
             next_flush: Instant::now() + config.flush_interval + phase,
         }
-    }
-
-    pub fn pcm(&self) -> &[u8] {
-        &self.pcm
     }
 
     pub fn deadline(&self) -> Instant {
@@ -151,7 +149,7 @@ impl Conn {
                 }
                 Message::Binary(p) if self.started && p.len() == FRAME_BYTES => {
                     self.seq += 1;
-                    self.pcm.extend_from_slice(&p);
+                    self.audio.push(&p);
                     self.meta.push(FrameMeta {
                         seq: self.seq,
                         received_at: Instant::now(),
@@ -205,15 +203,16 @@ impl Conn {
             oldest_at: first.received_at,
             newest_at: last.received_at,
             frames: self.meta.len() as u64,
-            audio_bytes: self.pcm.len() as u64,
+            audio_bytes: self.audio.pcm().len() as u64,
             flush_lateness_ms: lateness,
         })
     }
 
-    pub fn begin_pending(&mut self, batch: Batch, started: Instant) {
+    /// Hands the batch's audio to the caller; `next` collects the frames that follow it.
+    pub fn begin_pending(&mut self, batch: Batch, started: Instant, next: AudioBuf) -> AudioBuf {
         self.pending = Some(Pending { batch, started });
-        self.pcm.clear();
         self.meta.clear();
+        std::mem::replace(&mut self.audio, next)
     }
 
     pub fn has_pending(&self) -> bool {
@@ -265,7 +264,7 @@ impl Conn {
             let _ = reg.deregister(s);
         }
         if let Some(ws) = self.ws.as_mut() {
-            let _ = reg.deregister(ws.get_mut().get_mut());
+            let _ = reg.deregister(&mut ws.get_mut().get_mut().0);
         }
     }
 
@@ -279,7 +278,7 @@ impl Conn {
                 let _ = reg.reregister(&mut stream, ws_token(self.id), Interest::READABLE);
                 let config = WebSocketConfig::default().read_buffer_size(READ_BUFFER_BYTES);
                 self.ws = Some(WebSocket::from_raw_socket(
-                    ShortReadStream::new(stream),
+                    ShortReadStream::new(Socket(stream)),
                     Role::Server,
                     Some(config),
                 ));
@@ -297,7 +296,7 @@ impl Conn {
                 if self.ws_writable {
                     self.ws_writable = false;
                     let _ = reg.reregister(
-                        ws.get_mut().get_mut(),
+                        &mut ws.get_mut().get_mut().0,
                         ws_token(self.id),
                         Interest::READABLE,
                     );
@@ -308,7 +307,7 @@ impl Conn {
                 if !self.ws_writable {
                     self.ws_writable = true;
                     let _ = reg.reregister(
-                        ws.get_mut().get_mut(),
+                        &mut ws.get_mut().get_mut().0,
                         ws_token(self.id),
                         Interest::READABLE | Interest::WRITABLE,
                     );
@@ -430,7 +429,7 @@ mod tests {
     fn push_frames(conn: &mut Conn, n: usize) {
         for _ in 0..n {
             conn.seq += 1;
-            conn.pcm.extend_from_slice(&[0u8; FRAME_BYTES]);
+            conn.audio.push(&[0u8; FRAME_BYTES]);
             conn.meta.push(FrameMeta {
                 seq: conn.seq,
                 received_at: Instant::now(),
@@ -468,7 +467,11 @@ mod tests {
         push_frames(&mut conn, 3);
         let first = flush_now(&mut conn, now);
         let first_tag = first.tag();
-        conn.begin_pending(first, now.checked_sub(INFERENCE_TIMEOUT).unwrap());
+        conn.begin_pending(
+            first,
+            now.checked_sub(INFERENCE_TIMEOUT).unwrap(),
+            AudioBuf::new(),
+        );
         let Tick::Timeout(elapsed) = conn.on_timer(now, &c) else {
             panic!("expected timeout");
         };
@@ -479,7 +482,7 @@ mod tests {
         let second = flush_now(&mut conn, now);
         let second_tag = second.tag();
         assert_eq!((first_tag, second_tag), (1, 4));
-        conn.begin_pending(second, now);
+        conn.begin_pending(second, now, AudioBuf::new());
 
         conn.on_done(reg, first_tag, infer_ok(), &c);
         assert!(conn.has_pending(), "stale result consumed the new batch");
@@ -567,8 +570,8 @@ mod tests {
         two.extend_from_slice(&frame);
         client.write_all(&two).unwrap();
         pump_until(&mut conn, reg, |c| c.seq == 3);
-        assert_eq!(conn.pcm.len(), 3 * FRAME_BYTES);
-        assert!(conn.pcm.iter().all(|b| *b == 7));
+        assert_eq!(conn.audio.pcm().len(), 3 * FRAME_BYTES);
+        assert!(conn.audio.pcm().iter().all(|b| *b == 7));
 
         client
             .write_all(&masked_frame(0x2, &[0u8; FRAME_BYTES - 1]))
