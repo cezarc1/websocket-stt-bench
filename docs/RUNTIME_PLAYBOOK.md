@@ -221,14 +221,17 @@ Use the language and runtime versions from the measured build in both
 `README.md` and `docs/RESULTS.md`. Define the same label once in
 `analysis/stt_analysis/comparison_chart_gen.py` and add a row to `RUNTIMES`
 (tuple order: `name, sessions@1vCPU, sessions@2vCPU, LOC, dx, dy, ha`;
-`PARETO` is computed automatically), then run it from
-the `analysis/` dir with an explicit out path back to repo `docs/`:
+`PARETO` is computed automatically). Add the server to one group in
+`SESSION_MODELS` and one in `RUNTIME_MODELS`. Run the generator from
+`analysis/` with explicit output paths back to `docs/`.
 `cd analysis && ../.tools/bin/uv run python -m
 stt_analysis.comparison_chart_gen --out ../docs/loc-vs-capacity.png
 --vcpu-out ../docs/capacity-by-vcpu.png
+--runtime-out ../docs/capacity-by-runtime.png
 --concurrency-out ../docs/async-vs-event-loop.png --moves-out
 ../docs/what-moved-the-numbers.png --scaling-out ../docs/scaling-to-4-vcpu.png`.
-The README shows the vCPU, concurrency, code size and scaling charts.
+The README shows capacity by concurrency model and runtime, the async vs.
+event loop comparison, code size and scaling.
 `docs/RESULTS.md` includes code size, scaling and the other before/after comparisons.
 
 ### Phase 8 — Memory, then PR  ([ASK] before opening the PR)

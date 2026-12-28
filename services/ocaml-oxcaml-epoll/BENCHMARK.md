@@ -1,6 +1,6 @@
 # OxCaml, no Async: benchmark notes
 
-Hand-written epoll event loop. The numbers for every server are in [docs/RESULTS.md](../../docs/RESULTS.md), and how they are measured is in [docs/METHODOLOGY.md](../../docs/METHODOLOGY.md).
+Agent-written `epoll` event loop. The numbers for every server are in [docs/RESULTS.md](../../docs/RESULTS.md), and how they are measured is in [docs/METHODOLOGY.md](../../docs/METHODOLOGY.md).
 
 ## Current result
 

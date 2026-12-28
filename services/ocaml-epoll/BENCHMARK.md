@@ -1,6 +1,6 @@
 # OCaml 5.4, no Async: benchmark notes
 
-Hand-written epoll event loop. The numbers for every server are in [docs/RESULTS.md](../../docs/RESULTS.md), and how they are measured is in [docs/METHODOLOGY.md](../../docs/METHODOLOGY.md).
+Agent-written `epoll` event loop. The numbers for every server are in [docs/RESULTS.md](../../docs/RESULTS.md), and how they are measured is in [docs/METHODOLOGY.md](../../docs/METHODOLOGY.md).
 
 This directory holds no server code. `docker/ocaml-epoll.Dockerfile` builds [`services/ocaml-oxcaml-epoll`](../ocaml-oxcaml-epoll) unchanged with the stock compiler and adds `compat/sys.ml`, a 5-line stand-in for `Sys.Safe`, the one OxCaml-only standard-library call the source uses. The two rows differ only in the compiler.
 
