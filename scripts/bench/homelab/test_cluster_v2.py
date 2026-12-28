@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -918,25 +919,33 @@ class DryRunTests(unittest.TestCase):
 
 
 class DriverTests(unittest.TestCase):
-    """Driver.run with the cluster faked out at two seams: sweep.Sweep's
-    helm / wait_ready, and cluster_attempt.run_attempt."""
+    """Driver.run with the cluster faked out at three seams: sweep.Sweep's
+    helm / wait_ready, sweep.kubectl, and cluster_attempt.run_attempt. Without
+    the kubectl one, fresh_gateway deletes the gateway pod in the live cluster."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.helm_calls = []
+        self.kubectl_calls = []
         self.saved = (sweep.Sweep.helm, sweep.Sweep.wait_ready, ca.run_attempt, bv.time.sleep,
-                      la.require_binary)  # fmt: skip
+                      la.require_binary, sweep.kubectl)  # fmt: skip
         sweep.Sweep.helm = lambda sw, key, replicas, extra=(): self.helm_calls.append(
             (key, replicas, tuple(extra), tuple(sw.values)))
         sweep.Sweep.wait_ready = lambda sw, svc, timeout=300: (True, 0, None, "cezar-4090")
         bv.time.sleep = lambda _secs: None
         la.require_binary = lambda *a, **k: "stt-eval"
+
+        def fake_kubectl(*args):
+            self.kubectl_calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        sweep.kubectl = fake_kubectl
         self.addCleanup(self.restore)
 
     def restore(self):
         (sweep.Sweep.helm, sweep.Sweep.wait_ready, ca.run_attempt, bv.time.sleep,
-         la.require_binary) = self.saved  # fmt: skip
+         la.require_binary, sweep.kubectl) = self.saved  # fmt: skip
 
     def fake_attempts(self, behave):
         """`behave(sessions, nth call at that count)` -> (verdict, cores,
@@ -993,6 +1002,9 @@ class DriverTests(unittest.TestCase):
         code, result, out = self.drive()
         self.assertEqual(code, 0)
         self.assertEqual((result["confirmed"], result["first_fail"], result["bounded_by"]), (3200, 3300, "gateway"))
+        # Every point after the first starts on a fresh pod.
+        deletes = [call for call in self.kubectl_calls if call[:2] == ("delete", "pod")]
+        self.assertEqual(len(deletes), len(self.points()) - 1)
         self.assertEqual(result["baseline_point"]["sessions"], 800)
         self.assertEqual(result["bottleneck"]["confirmed"]["attribution"], "gateway")  # 97 % of the limit
         fail = result["bottleneck"]["first_fail"]

@@ -111,7 +111,7 @@ Here's a local smoke test with 50 clients. The [benchmarks above ran on Kubernet
 
 ```sh
 just check        # checks the toolchains and runs the test suites
-just conformance  # builds the images, tests the servers and shuts them down
+just conformance rust-axum  # builds that server, tests it and shuts it down
 docker compose --profile single up -d --wait rust-axum-single
 docker compose --profile loadgen run --rm loadgen \
   --url ws://rust-axum-single:3000/ws/stt --sessions 50 --warmup-secs 5 --measure-secs 15

@@ -333,41 +333,14 @@ analyze-results-slo-budget input out max_error_rate profile="balanced-realtime" 
 compose-build:
     docker compose --profile single --profile multi --profile loadgen build
 
-conformance: compose-build
-    cleanup() { docker compose --profile single --profile loadgen down; }; \
-    trap cleanup EXIT; \
-    docker compose --profile single up -d --no-build \
-      rust-axum-single \
-      rust-sync-single \
-      elixir-phoenix-single \
-      python-fastapi-stock-single \
-      python-fastapi-mt-single \
-      typescript-bun-single \
-      go-nethttp-single \
-      java-helidon-nima-single \
-      scala-pekko-single \
-      cpp23-uwebsockets-single \
-      ocaml-oxcaml-single \
-      ocaml-oxcaml-epoll-single \
-      ocaml-epoll-single \
-      ocaml-websocket-async-single; \
-    docker compose --profile loadgen run --rm --no-deps \
-      --entrypoint /usr/local/bin/stt-conformance \
-      loadgen \
-      --service rust-axum-single=ws://rust-axum-single:3000/ws/stt \
-      --service rust-sync-single=ws://rust-sync-single:10000/ws/stt \
-      --service elixir-phoenix-single=ws://elixir-phoenix-single:4000/ws/stt \
-      --service python-fastapi-stock-single=ws://python-fastapi-stock-single:8000/ws/stt \
-      --service python-fastapi-mt-single=ws://python-fastapi-mt-single:8000/ws/stt \
-      --service typescript-bun-single=ws://typescript-bun-single:7000/ws/stt \
-      --service go-nethttp-single=ws://go-nethttp-single:6000/ws/stt \
-      --service java-helidon-nima-single=ws://java-helidon-nima-single:5000/ws/stt \
-      --service scala-pekko-single=ws://scala-pekko-single:2500/ws/stt \
-      --service cpp23-uwebsockets-single=ws://cpp23-uwebsockets-single:1500/ws/stt \
-      --service ocaml-oxcaml-single=ws://ocaml-oxcaml-single:9000/ws/stt \
-      --service ocaml-oxcaml-epoll-single=ws://ocaml-oxcaml-epoll-single:9200/ws/stt \
-      --service ocaml-epoll-single=ws://ocaml-epoll-single:9300/ws/stt \
-      --service ocaml-websocket-async-single=ws://ocaml-websocket-async-single:9100/ws/stt
+# With no name it lists the servers and builds nothing.
+# Build and test only the servers you name: `just conformance rust-axum go-nethttp`.
+conformance *servers:
+    bash scripts/conformance.sh {{servers}}
+
+# Every server. Slow: a cold build compiles OxCaml from source (20-30 min).
+conformance-all:
+    bash scripts/conformance.sh --all
 
 compose-single:
     docker compose --profile single up --build
