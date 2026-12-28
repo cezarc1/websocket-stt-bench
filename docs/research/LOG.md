@@ -1831,3 +1831,11 @@ Results of what was still running in the 21:25 entry above.
 - **Change:** in rattle-h2, a waker that is replaced or not needed is dropped and not called (`services/rattle/patches/rattle-h2-no-self-wake.patch`). Library test: a request that is polled ten times before its response has come calls its waker 0 times, and is woken when it comes. The original fails it.
 - **Review:** accepted. One behavior differs: if several tasks wait for the same request's cancel at once, only the last that asked is woken. The gateway doesn't use this, and the patch documents it.
 - *Prediction, as before: 100 to 250 more streams, so now 5,300 to 5,450, and CPU at 1,400 under 45%.* To count as a capacity gain it has to beat 5,200 by more than 200, so 5,500 or more in steps of 100.
+
+### 2026-12-28 00:35 — Rattle: correction, change 1 is tested and not verified
+
+- **Correction to the entries of 00:08 and 00:14.** `rattle-hc-1` (5,200 streams) contains a rattle-async whose own proof is refused. We measured it before we ran that check. It passes its tests, and the review stands, but nothing there may be called verified. The capacity number is the unverified code's.
+- **Refused, 6 errors in `//runtime:rattle_async`:** three new functions do their work under the library's lock without the contract that it ends and never panics; two older proofs (`Polls.antt`, `Timeouts.antt`) have to name the set that the change brought in; and `deregister` breaks the contract of `epoll_ctl_add`. The last is the older Rosetta patch, which `services/rattle/BENCHMARK.md` already says isn't covered, and which **the untuned baseline of 4,800 has too**. `//core:async_core` and Rattle's standard library were accepted in the same run.
+- **Not touched:** the proof of `services/rattle/core`. It uses neither library.
+- **Change 2** wasn't built or measured. It waits for its proofs.
+- **From now on** the proofs of the libraries and of the core are checked before a change is measured. A change of code to get a proof through is a new image and a new measurement.
