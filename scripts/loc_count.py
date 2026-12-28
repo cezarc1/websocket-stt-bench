@@ -44,7 +44,7 @@ import subprocess
 import sys
 from pathlib import PurePosixPath
 
-C_LIKE = {".rs", ".go", ".ts", ".java", ".scala", ".cpp", ".hpp", ".h", ".c", ".cc"}
+C_LIKE = {".rs", ".go", ".ts", ".java", ".scala", ".cpp", ".hpp", ".h", ".c", ".cc", ".blood"}
 OCAML = {".ml", ".mli"}
 ELIXIR = {".ex"}
 PYTHON = {".py"}
@@ -65,6 +65,11 @@ SERVICES = {
     "ocaml-oxcaml-epoll": ("oxcaml-epoll", ["lib", "linux", "bin"]),
     "ocaml-epoll": ("ocaml-epoll (stock OCaml)", ["compat"]),
     "cpp23-uwebsockets": ("C++23", ["src"]),
+    "blood-vein": (
+        "Blood",
+        ["client.blood", "config.blood", "inference.blood", "main.blood"]
+        + ["protocol.blood", "session.blood", "socket.blood"],
+    ),
 }
 
 # service -> category -> files, as paths relative to the service directory
@@ -95,6 +100,7 @@ INFRA = {
     "rust-sync": {
         "http": ["src/http", "src/inference/slot", "src/inference/pool"],
     },
+    "blood-vein": {"event-loop": ["socket"]},
 }
 CATEGORIES = ("websocket", "http", "json", "event-loop")
 
@@ -303,7 +309,7 @@ def is_test(rel: str) -> bool:
     name = parts[-1]
     return (
         any(p in ("test", "tests", "__tests__") for p in parts[:-1])
-        or name.endswith("_test.go")
+        or name.endswith(("_test.go", "_tests.blood"))
         or ".test." in name
         or name.startswith("test_")
     )
