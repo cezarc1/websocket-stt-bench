@@ -1726,3 +1726,15 @@ Surprise: neither limit was the event loop. Conformance passed throughout, becau
 Doubts: past saturation the closures relieve the server, so the 8,800–13,500 points say nothing about how it degrades. At 8,700 the CPU is already full, so the fix alone may move the edge only a little.
 
 Next, queued: `blood-bigbatch` = the fix plus one read per wakeup plus clients changed in place. Those two cut CPU by about 40% in a local container at 1,000 sessions. Prediction: confirmed between 10,500 and 13,000 (60%), stopped by newest p50 rather than errors (70%).
+
+### 2026-12-28 04:25 — Blood, 1 vCPU: 8,700 → 9,700, and the oldest clients starved
+
+Ran: `blood-bigbatch` (`12e2eaa`, sha256:e5644599), campaign `blood-1vcpu-bigbatch`, 8 attempts. In-cluster conformance passed first.
+
+- Confirmed 9,700 (two passes, newest p50 / p95 153 / 194 ms, 1.0 cores). First fail 9,800: error rate only, 42 sessions closed, 176 / 233 ms.
+- Prediction missed twice. I expected 10,500 or more, stopped by newest p50.
+- The lost sessions were numbers 0–41 at 9,800 and 0–338 at 10,000: exactly the first to connect. Longest gap between replies was 9.0 and 9.2 s, and 10 s of queued audio closes a session.
+- Cause: 16 connections × 100 streams = 1,600. At about 0.163 s per request, 9,800 requests a second need about 1,600. With no stream free, the tick waits, but it always scanned clients from newest to oldest, so the oldest never got one. The stream count wasn't recorded, so this is arithmetic plus the session numbers, not a direct reading.
+- Reproduced without load: 400 clients on 100 streams got between 0 and 4 replies each. With the scan resuming where it ran out, 2 each. A first version of the test with 200 clients passed on the broken code.
+
+Next, queued: `blood-fair` = fair sharing plus 32 connections, then a node profile. Prediction: confirmed 9,800–10,600 (65%), stopped by newest p50 (75%), because the CPU is already full at 8,500.

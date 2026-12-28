@@ -17,7 +17,7 @@ fn load_config() -> Option<Config> needs { std.sys.Env, std.sys.Dns } {
     let delay = std.num.parse_u64(std.sys.Env.var("MODEL_DELAY_MS") ?? "75") ?? return .None
     let interval = std.num.parse_u64(std.sys.Env.var("FLUSH_INTERVAL_MS") ?? "1000") ?? return .None
     let jitter = std.num.parse_u64(std.sys.Env.var("FLUSH_PHASE_JITTER_MS") ?? "0") ?? return .None
-    let clients = std.num.parse_u64(std.sys.Env.var("INFERENCE_HTTP_CLIENTS") ?? "16") ?? return .None
+    let clients = std.num.parse_u64(std.sys.Env.var("INFERENCE_HTTP_CLIENTS") ?? "32") ?? return .None
     if clients == 0 || clients > 1024 { return .None }
     if port == 0 || passes == 0 || interval == 0 || interval > 10000 || jitter > interval { return .None }
     let base = std.sys.Env.var("INFERENCE_URL") ?? "http://127.0.0.1:9000"
