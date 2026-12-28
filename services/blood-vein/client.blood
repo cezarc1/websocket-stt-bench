@@ -92,15 +92,12 @@ priv fn Client.frames(mut c: Client, data: [u8], now: u64, interval: u64) {
     }
 }
 
-fn Client.read(mut c: Client, now: u64, interval: u64) -> bool needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.new()
-    for _ in 0..16 {
-        let .Some(n) = c.socket.read(mut buf) else { return false }
-        if n == 0 { break }
-        c.feed(buf.view_of(), now, interval)
-        if c.closing { break }
-        buf.clear()
-    }
+// One read per wakeup. The poller is level-triggered, so it reports the socket
+// again if anything is left. `buf` is scratch space shared by every client.
+fn Client.read(mut c: Client, mut buf: std.bytes.Bytes, now: u64, interval: u64) -> bool needs { std.sys.Net } {
+    buf.clear()
+    let .Some(n) = c.socket.read(mut buf) else { return false }
+    if n > 0 { c.feed(buf.view_of(), now, interval) }
     true
 }
 

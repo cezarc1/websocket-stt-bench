@@ -99,7 +99,7 @@ fn Model.receive(mut m: Model, data: [u8], cfg: Config, mut replies: Vec<Reply>)
     true
 }
 
-fn Model.ready(mut m: Model, ev: std.sys.PollEvent, cfg: Config, mut replies: Vec<Reply>) -> bool
+fn Model.ready(mut m: Model, ev: std.sys.PollEvent, mut buf: std.bytes.Bytes, cfg: Config, mut replies: Vec<Reply>) -> bool
     needs { std.sys.Net } {
     if ev.error { return false }
     if m.link is .Connecting {
@@ -107,13 +107,9 @@ fn Model.ready(mut m: Model, ev: std.sys.PollEvent, cfg: Config, mut replies: Ve
         m.link = .Open
     }
     if ev.readable {
-        let data = std.bytes.Bytes.new()
-        for _ in 0..16 {
-            let .Some(n) = m.socket.read(mut data) else { return false }
-            if n == 0 { break }
-            if !m.receive(data.view_of(), cfg, mut replies) { return false }
-            data.clear()
-        }
+        buf.clear()
+        let .Some(n) = m.socket.read(mut buf) else { return false }
+        if n > 0 && !m.receive(buf.view_of(), cfg, mut replies) { return false }
     }
     !ev.hangup
 }

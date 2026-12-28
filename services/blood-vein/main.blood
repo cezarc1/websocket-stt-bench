@@ -11,6 +11,7 @@ struct Server {
     cursor: u64 = 0,
     next_id: u64,
     cfg: Config,
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
 fn Server.accept_ready(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
@@ -35,7 +36,7 @@ fn Server.keep(mut s: Server, move c: Client) needs { std.sys.Net, std.sys.Poll 
 
 fn Server.client_ready(mut s: Server, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(c) = s.clients.remove(ev.token.raw) else { return }
-    if ev.error || (ev.readable && !c.read(now, s.cfg.interval)) || ev.hangup {
+    if ev.error || (ev.readable && !c.read(mut s.scratch, now, s.cfg.interval)) || ev.hangup {
         c.socket.close(mut s.poll)
         return
     }
@@ -107,7 +108,7 @@ fn Server.run(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Random, 
                 s.accept_ready(now)
             } else if ev.token.raw <= s.pool.len() {
                 let i = ev.token.raw - 1
-                if !(s.pool[i].link is .Down) && !s.pool[i].ready(ev, s.cfg, mut replies) {
+                if !(s.pool[i].link is .Down) && !s.pool[i].ready(ev, mut s.scratch, s.cfg, mut replies) {
                     s.lose(i, now, mut replies)
                 }
             } else {
