@@ -1839,3 +1839,27 @@ Results of what was still running in the 21:25 entry above.
 - **Not touched:** the proof of `services/rattle/core`. It uses neither library.
 - **Change 2** wasn't built or measured. It waits for its proofs.
 - **From now on** the proofs of the libraries and of the core are checked before a change is measured. A change of code to get a proof through is a new image and a new measurement.
+
+### 2026-12-28 01:25 — Rattle: the checker accepts the whole server, and the prediction for `rattle-hc-2`
+
+- **Question** (owner's): can the implementation be formally verified?
+- **Side by side on the bench node** (real x86-64, one from-scratch run, nothing pushed). Each target was built with its proofs and judged by its log:
+
+| Source | Result |
+|---|---|
+| Rattle's standard library | accepted |
+| rattle-async, original | accepted |
+| with the Rosetta patch, as in the untuned baseline (4,800) | refused, 1 error |
+| as in `rattle-hc-1` (5,200) | refused, 6 errors |
+| with change 1 repaired (commit `c620559`) | accepted |
+| rattle-h2, original and with change 2 | accepted |
+| wire-core, rattle-transport, `services/rattle/core` | accepted |
+| the core's seven broken versions | all refused |
+
+- **The whole program:** the gateway and `protocol` were built with `proved = False`. With the check on, `protocol` passed as it was and the gateway had two open goals: a read or a write on its socket type never counts more bytes than the buffer has. Rattle's stock tactic answers both. No code, contract or spec changed. So far this was a scratch copy on a Mac, with change 2 in it. The build of `rattle-hc-2` is the check from clean sources.
+- **What it means:** no undefined behavior, for any input and thread schedule, given Rattle's trusted base. `main` promises nothing more, so it isn't a proof that the server is correct, that it goes on, or that it never panics.
+- **Broken versions of change 1:** of eleven, the compiler or a proof refuses seven, and the library's edge tests catch the other four. **Of change 2:** of six, the proofs refuse four. The other two (a waker that isn't needed is called after all, and one that is needed never is) pass them, so only tests stand behind the point of that change.
+- **Review of the repaired change 1:** accepted with fixes. Done: the library's README and E13 say what isn't proved and when E13 doesn't hold (a byte taken with `MSG_OOB`, kernel TLS), and the build notes describe the patch. Open: no test counts the skipped reads, `poll_read` isn't in the new edge tests, and no step in this repository runs those tests.
+- **Correction to 00:08:** "An empty `read` must cost less than half of a pair" was a guess, since reads per frame weren't counted again. That entry also left out that every attempt carries the note `foreign_workload`, for three monitoring pods on the node. The baseline and the Rust + Tokio control had the same three. `docs/METHODOLOGY.md` calls such numbers exploratory.
+- **`rattle-hc-2`:** change 1 repaired, without the Rosetta patch, built with the whole check. *Prediction: 5,100 to 5,300 streams (75%), the same as `rattle-hc-1` within a step. The repair takes a lock per read where the first version had an atomic flag.* This isn't a new gain to claim. It replaces an unverified number with one for the code that was checked.
+- **Source:** `results/homelab/rattle-logs/proof-1/` (local), `services/rattle/BENCHMARK.md`.
