@@ -1910,3 +1910,13 @@ Results of what was still running in the 21:25 entry above.
 - *Predictions: (1) `rattle-hc-2` is slower (55%). (2) `rattle-first` is slower (85%). (3) can't be told apart (80%).*
 - **What it can't say:** it sets no confirmed limit. And if (1) comes true, it shows that the repair as a whole costs something, not that the lock does. That needs a profile. A cheaper design would have to pass the same proof.
 - **Limits of the hill climb:** `rattle-hc-2` was measured without a gain and `rattle-hc-3` isn't expected to bring one. If `rattle-hc-4` doesn't either, that is three in a row, and it stops there.
+
+### 2026-12-28 05:43 — Rattle, `rattle-hc-3`: 5,000 streams with the session rules proved
+
+- **Image:** the session proofs on top of `rattle-hc-2`, commit `2222140`, `sha256:50cb22f3…`. The node built the target that carries the whole check (`//gateway:gateway`, `ROSETTA=0`) from clean sources, and conformance had 0 failures.
+- **Result:** 5,000 confirmed (two passes, added p50 52 and 48 ms). 5,100 and 5,200 fail on newest p95, once each; 5,400 and 5,800 fail on more gates. Bounded by the server.
+- **Prediction held:** within 100 streams of `rattle-hc-2` (80%), so 4,900 to 5,100.
+- **No gain, and none was expected.** That is two measured versions in a row without one.
+- **Not a sign that the proofs are free.** At 5,000 the added p50 was 39 and 43 ms for `rattle-hc-2`, 48 and 52 ms here. The two ran hours apart, so the side-by-side comparison decides, by the rule in the entry before this one.
+- **Not eligible for publication,** like every other run here: pods from outside the benchmark were on the node.
+- **Source:** `results/homelab/v2/rattle-hc-3` (local).
