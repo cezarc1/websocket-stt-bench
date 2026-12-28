@@ -1795,3 +1795,24 @@ Results of what was still running in the 21:25 entry above.
   - metrics-server was down with that node, so the CPU use of unrelated pods wasn't recorded.
   - `docker/rattle.Dockerfile` got a `bazel shutdown`, because the node's rootless builder shares processes between steps.
 - **Source:** `results/homelab/v2/rattle-control`, `results/homelab/v2/rattle-first` (local). The gateway is commit `29ca26a`.
+
+### 2026-12-27 23:20 — Rattle's profile, and predictions for two changes
+
+- **Ran:** `profile_server.sh` on image `rattle-first` at 1,400 and 4,800 streams (campaigns `rattle-first-profile-1400` and `-4800`). All four attempts passed, but they aren't capacity evidence, since a profiler was attached. Shares below are of the server's CPU at steady load.
+
+| | 1,400 | 4,800 |
+|---|---|---|
+| Rattle code | 76% | 36% |
+| `read` system calls, with what they do in the kernel | 12% | 45% |
+| `read` calls per audio frame | 2.1 | 2.0 |
+| `epoll_wait` calls per second | 79,000 | 7,000 |
+| Polls that wait for an inference response (`Answer::response`) | 5.6% | 0.4% |
+
+- **Full CPU at 1,400, explained:** a request that waits for its response wakes itself on every poll. rattle-h2 stores the new waker and calls the one it replaces, which belongs to the same task. The task queue is then never empty. With no streams the server uses about 0.01% of a core, so it isn't a constant spin.
+- **It isn't what limits capacity.** Real work crowds the self-waking out: by the ratio of the two `Answer::response` shares it costs about 5% at 4,800.
+- **The largest cost at the edge is reading.** Every frame takes two `read` calls, and the second finds nothing. Rust + mio had the same and got a fix.
+- **Refuted:** that each clock read is a system call. The library's source looks that way, but the profile shows the vDSO, and no `clock_gettime` was counted. All clock work is about 1% at 4,800.
+- **Rule for keeping a change**, set before any is measured: its limit is confirmed (two passes, a fail above) and beats the best so far by more than 200 streams, or it is simpler at equal capacity. The load generator, judge, SLO, simulator, tests, timings, pinning and pod shape don't change. Each change is reviewed for reward hacking by an agent that didn't write it.
+- **Change 1, skip the read that finds nothing** (rattle-async). After a TCP read that doesn't fill the buffer, wait for the next event before reading again. A socket whose peer has closed must still be read to its end. *Prediction: 5,300 to 5,700 streams (60%); `read` calls per frame fall to about 1.0 to 1.1 (90%).*
+- **Change 2, stop the self-waking** (rattle-h2). *Prediction: 100 to 250 more streams, so it may not meet the rule on capacity (60%); CPU at 1,400 falls from 100% to under 45% (80%).* It removes a real defect either way, so if it falls short on capacity it is reported as that, not as a gain.
+- **Source:** `results/homelab/profile/` (local).

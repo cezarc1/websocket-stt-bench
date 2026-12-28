@@ -78,7 +78,7 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 **Remaining gaps**
 
 - It hasn't run without the rattle-async patch on real x86-64, where the patch shouldn't be needed.
-- It uses its whole vCPU even at 1,400 streams. The cause isn't confirmed yet.
+- It uses its whole vCPU even at 1,400 streams, because in rattle-h2 a request that waits for its response keeps waking itself. At the edge that costs only about 5%.
 - No measurement at 2 vCPU, and none of memory under load. Idle memory is about 260 MiB under Rosetta and about 1 MiB on the node.
 - Nobody here has bootstrapped the compiler.
 - Not in `just check`, `scripts/doctor.sh`, CI or the top-level README.
