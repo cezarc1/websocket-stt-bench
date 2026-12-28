@@ -34,7 +34,9 @@ struct Model {
     jobs: Map<u32, Job> = Map.new(),
 }
 
-priv const H2: http.H2Config = http.H2Config { max_body: 65536, max_send_body: MAX_PCM }
+// `max_body` also caps requests: the client checks them against it and ignores
+// `max_send_body`. A refused request closes the session.
+priv const H2: http.H2Config = http.H2Config { max_body: MAX_PCM }
 
 fn new_model(token: u64) -> Model {
     let socket = Socket { raw: -1, id: token }

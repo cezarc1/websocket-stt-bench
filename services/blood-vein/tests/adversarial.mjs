@@ -90,4 +90,18 @@ await check("close code survives a client that keeps sending", async () => {
   }
 });
 
+// Missing one flush leaves over 2 s of audio for the next request. It is well
+// inside the 10 s a session may queue, so it has to be answered.
+await check("a 3 s backlog is sent as one request", async () => {
+  const s = await open(7).opened;
+  s.ws.send(START);
+  s.ws.send(frame(7));
+  await until("the first request", async () => (await inflight()) >= 1);
+  for (let k = 0; k < 150; k++) s.ws.send(frame(k));
+  await until("two partials", () => s.partials.length >= 2 || s.code !== null);
+  assert.equal(s.code, null, `closed with ${s.code}`);
+  assert.deepEqual([s.partials[1].oldest_frame_seq, s.partials[1].newest_frame_seq], [2, 151]);
+  s.ws.close(1000);
+});
+
 if (failures.length) process.exit(1);
