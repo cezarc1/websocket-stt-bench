@@ -17,6 +17,7 @@ Concurrent WebSocket sessions held inside the [SLO](METHODOLOGY.md#the-slo-what-
 | TypeScript 6.0.3 / [Bun 1.3.13](https://bun.sh/) | event loop (the runtime's), callbacks | 5900 | not measured | 932 | [runs](../services/typescript-bun/BENCHMARK.md) |
 | OCaml 5.4.1 / Async | async tasks, one thread | 5900† | — | 1039 | [runs](../services/ocaml-websocket-async/BENCHMARK.md) |
 | Go 1.26.10 / `net/http` | goroutines | 5700† | 6900† (1.21×) | 802 | [runs](../services/go-nethttp/BENCHMARK.md) |
+| [Rattle](https://github.com/anthropics/rattle) `3237c149` / [rattle-async](https://github.com/by77er/rattle-async) | async tasks | 4900 | not measured | 939 | [runs](../services/rattle/BENCHMARK.md) |
 | Java 25.0.3+9 / [Helidon Níma](https://helidon.io/) | virtual threads | 3700† | 7200† (1.95×) | 1013 | [runs](../services/java-helidon-nima/BENCHMARK.md) |
 | Scala 3.3.7 / [Apache Pekko](https://pekko.apache.org/) | actors (Pekko, with streams) | 2000 | 2800 (1.40×) | 846 | [runs](../services/scala-pekko/BENCHMARK.md) |
 | CPython 3.15.2t free-threaded / FastAPI + Granian | async tasks | 1700 | 3000 (1.76×) | 597 | [runs](../services/python-fastapi/BENCHMARK.md) |
@@ -28,7 +29,7 @@ The [build pins](../versions.lock.toml) include Clang 21.1.8 for C++23 and Erlan
 How to read it:
 
 - "How it is written" is the strategy, not the runtime. On Linux every server here ends up on epoll. What differs is whether the server's own code runs as callbacks on the event loop, or a runtime such as Tokio, OCaml's Async or Go's scheduler runs tasks, goroutines, threads or actors on top of it.
-- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
+- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rattle on 12-28, and it isn't in the charts), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
 - Each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
 - "≥" rows are lower bounds: above about 12,500 sessions the load generator, not the server, ends the measurement.
 - "—" means a single event loop that can't use a second core.
@@ -72,6 +73,18 @@ Why do the agent-written loops hold more? epoll itself adds nothing, since every
 
 We collected one profile per row. The Rust server using `mio` also uses a second thread and HTTP/1.1 to the model, so we can’t isolate those effects.
 
+## Rattle: the one with proofs
+
+Rattle is a language close to Rust whose compiler checks proofs about the program. This server holds 4,900 streams on 1 vCPU: less than async Rust (7,400), more than Python (1,700).
+
+- **Proved, for every input and every schedule of its threads:** the whole program, libraries included, has no undefined behavior such as memory corruption. For each session, at most one request is open at a time, and a request carries exactly the audio frames that it names.
+- **Not proved:** that the server answers, that it never hangs or panics, or what its replies say. The harness checks replies, audio and latency, as for every server here, but only in the runs that we did.
+- **Trusted:** the compiler, which also checks the proofs, and Rattle's models of the CPU and of Linux. The compiler is a third party's build that we didn't bootstrap ourselves.
+- **Untuned it held 4,800,** in a build whose proof hadn't passed. Four rounds of tuning gave no gain that counts. A faster version, at 5,200, was refused by the proof, and the repaired one held 5,000. In a side-by-side comparison the repaired one was slower in 8 of 9 pairs.
+- **What it cost to write:** 386 lines of specs and proofs beside 1,081 of code.
+
+[What each proof says and leaves out](../services/rattle/BENCHMARK.md#what-is-proved)
+
 ## Does the 1 → 2 vCPU step predict 4 vCPU?
 
 ![Sessions at 1, 2 and 4 vCPU against the Amdahl curve through the first two points](scaling-to-4-vcpu.png)
@@ -112,13 +125,15 @@ Counted by [`scripts/loc_count.py`](../scripts/loc_count.py), run on the current
 | Rust 1.95.0 / `mio` (two threads) | 948 | 1,421 | 12 |
 | OxCaml 5.2.0+ox, epoll | 980 | 2,113 | 25 |
 | OCaml 5.4.1, epoll | 985 | 2,118 | 26 |
+| Rattle | 939 | 1,081 | 9 |
 | Java 25.0.3+9 / Helidon Níma | 1,013 | 1,013 | 17 |
 | OCaml 5.4.1 / Async | 1,039 | 1,572 | 29 |
 | C++23 / uWebSockets | 1,303 | 1,303 | 14 |
 | OxCaml 5.2.0+ox / Async | 1,930 | 2,470 | 35 |
 
 - Production code only: no tests, comments, docstrings or blank lines.
-- To compare like with like, the count leaves out whole files that rebuild something other servers get from a library or their runtime: the WebSocket protocol, HTTP/1.1, JSON primitives, the event loop. That applies to the four OCaml servers and to Rust on `mio`; the file list is `INFRA` in the script.
+- To compare like with like, the count leaves out whole files that rebuild something other servers get from a library or their runtime: the WebSocket protocol, HTTP/1.1, JSON primitives, the event loop. That applies to the four OCaml servers, to Rust on `mio` and to Rattle's JSON reader; the file list is `INFRA` in the script.
+- Rattle also has 386 lines of specs and proofs in files of their own, which aren't counted. Contracts inside its source files are.
 - OxCaml + Async includes a 581-line diagnostics module that is off in every measured deployment.
 - The code was tidied after the measurement without changing behaviour, so it is not byte-for-byte what was measured.
 

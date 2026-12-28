@@ -1,11 +1,25 @@
 # Rattle: build notes
 
-One task per session on [rattle-async](https://github.com/by77er/rattle-async), HTTP/2 to the inference server. It passes conformance on an Apple Silicon Mac under emulation and on the x86-64 bench node. **First working version, untuned: 4,800 streams at 1 vCPU** (two passes; 4,900 fails), bounded by the server. Details: `docs/research/LOG.md`, 2026-12-27 22:54.
+One task per session on [rattle-async](https://github.com/by77er/rattle-async), HTTP/2 to the inference server. It passes conformance on an Apple Silicon Mac under emulation and on the x86-64 bench node. **4,900 streams at 1 vCPU** (two passes; 5,000 fails), bounded by the server, and the whole program passes Rattle's proof. It ran under the same harness and limits as the other servers, with three monitoring pods on the node, so it is exploratory.
+
+| Version | What changed | 1 vCPU | Whole program proved |
+|---|---|---:|---|
+| First, untuned | | 4,800 | no |
+| `rattle-hc-1` | Skips the read that finds nothing | 5,200 | no, the library's proof refused it |
+| `rattle-hc-2` | The same, repaired | 5,000 | yes |
+| `rattle-hc-3` | Two rules for each session proved | 5,000 | yes |
+| **`rattle-hc-4`, the code here** | Waiting requests don't wake themselves | **4,900** | yes |
+
+- **Tuning gained nothing that counts:** 100 streams, one search step. Each number comes from one search, so 4,900, 5,000 and 5,200 are too close to rank by.
+- **Side by side** (36 runs, the rule written first), the untuned version has the higher p95 latency in 9 of 9 pairs against `rattle-hc-2`, so skipping the read helps. The repair that its proof asked for costs some of that: worse than `rattle-hc-1` in 8 of 9. No cost of the session rules showed.
+- **At low load it now rests:** 21% of the core at 1,250 streams, where every version before used all of it.
+
+Details: `docs/research/LOG.md`, from 2026-12-27 22:54 to 2026-12-28 10:18.
 
 | Directory | Lines | What it does | No undefined behavior | Does what it should |
 |---|---|---|---|---|
 | `core/` | 115 | Keeps the audio, and decides when a request starts and which frames it takes | proved | proved |
-| `protocol/` | 664 | Handshake, WebSocket messages, JSON, timer and replies, without IO | proved | two rules proved, the rest unit tests |
+| `protocol/` | 659 | Handshake, WebSocket messages, JSON, timer and replies, without IO | proved | two rules proved, the rest unit tests |
 | `gateway/` | 307 | Sockets, clock and HTTP/2 | proved | tests over real sockets |
 
 ## What is proved
@@ -68,7 +82,7 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 | | |
 |---|---|
 | Runtime | Rattle at `3237c149`, with the libraries pinned in [versions.lock.toml](../../versions.lock.toml) |
-| Production code | 1,086 lines without comments and blanks: 115 core, 664 protocol, 307 gateway. Plus 386 lines of specs and proofs. The first version had 988 and 67 |
+| Production code | 1,081 lines by `scripts/loc_count.py`: 115 core, 659 protocol, 307 gateway. 939 of them count in the comparison with the other servers, which leaves out the JSON reader. Plus 386 lines of specs and proofs in their own files. The first version had 988 and 67 |
 | Tests | 476 lines of unit tests, 483 lines of tests over sockets, 111 lines that break the code on purpose |
 | Start → first program → first green conformance | 19:55 → 20:17 → 20:34 (39 minutes) |
 | Core proof accepted | 20:37 |
@@ -91,7 +105,7 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 **Remaining gaps**
 
 - No test counts system calls, so nothing would notice if the skipped read came back. The library's own edge tests were run by hand, and no step here runs them.
-- It uses its whole vCPU even at 1,400 streams, because in rattle-h2 a request that waits for its response keeps waking itself. At the edge that costs only about 5%.
+- The repaired read costs a lock, and a wait that is given up forgets that the socket was empty. A profile puts these at about 0.7% and at most 1.2% of the core. Keeping that knowledge until the next `clear` should pass the proof, but wasn't tried.
 - No measurement at 2 vCPU, and none of memory under load. Idle memory is about 260 MiB under Rosetta and about 1 MiB on the node.
 - Nobody here has bootstrapped the compiler.
-- Not in `just check`, `scripts/doctor.sh`, CI or the top-level README.
+- Not in `just check`, `scripts/doctor.sh` or CI, and not in the charts.
