@@ -37,3 +37,49 @@ test "a late wakeup preserves the phase and skips missed intervals" {
     assert s.due(4100, 1000) is .None
     assert s.next_flush == 4370 && !s.busy
 }
+
+test "frames cut at any byte give the same audio as whole ones" {
+    let mask: Option<[u8; 4]> = .Some([1u8, 2u8, 3u8, 4u8])
+    let buf = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut buf, true, 1, b"{\"type\":\"start\"}", mask)
+    for n in 0..5u8 {
+        let pcm: [u8; 640] = [n; 640]
+        http.ws_encode_frame_into(mut buf, true, 2, pcm, mask)
+    }
+    for size in [1u64, 3u64, 647u64, 648u64, 649u64, 1300u64, 65536u64] {
+        let c = new_client(Socket { raw: -1, id: 7 }, 0, 0)
+        c.upgraded = true
+        let at: u64 = 0
+        while at < buf.len() {
+            let end = std.num.min<u64>(at + size, buf.len())
+            c.feed(buf.view_range(at, end), 1, 1000)
+            at = end
+        }
+        assert !c.closing && c.head.len() == 0 && c.audio.pending.len() == 5 * FRAME_BYTES
+        for n in 0..5u64 {
+            assert c.audio.pending[n * 640].to_u64() == n && c.audio.pending[n * 640 + 639].to_u64() == n
+        }
+    }
+}
+
+test "bad framing around audio still closes the session" {
+    let mask: Option<[u8; 4]> = .Some([1u8, 2u8, 3u8, 4u8])
+    let pcm: [u8; 640] = [0u8; 640]
+    let whole = http.ws_encode_frame(true, 2, pcm, mask)
+    let part = http.ws_encode_frame(false, 2, pcm, mask)
+    let unmasked = http.ws_encode_frame(true, 2, pcm, .None)
+    let stray = http.ws_encode_frame(true, 0, pcm, mask)
+    // Audio inside an unfinished message, no mask, a continuation of nothing.
+    for (first, second) in [(part, whole.clone()), (whole.clone(), unmasked), (whole, stray)] {
+        let c = new_client(Socket { raw: -1, id: 7 }, 0, 0)
+        c.upgraded = true
+        c.audio.started = true
+        let both = std.bytes.Bytes.new()
+        both.push_bytes(first.view_of())
+        both.push_bytes(second.view_of())
+        c.feed(both.view_of(), 1, 1000)
+        assert c.closing
+        let out = c.ws.next_outbound(0)
+        assert out.view_of()[2..4] == b"\x03\xea"
+    }
+}

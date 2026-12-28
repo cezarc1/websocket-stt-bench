@@ -1,20 +1,25 @@
 namespace gateway
 
+// Let the gateway see oversized messages in the conformance suite.
+// A 640-byte WebSocket limit would cause an early 1009 instead of 1003.
+priv const MAX_MESSAGE: u64 = 65536
+
 struct Client {
     socket: Socket,
     ws: vein.ws.Connection,
     audio: Session = Session {},
     upgraded: bool = false,
     closing: bool = false,
+    // The upgrade request, then any WebSocket frame that hasn't fully arrived.
     head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    // Vein is partway through a fragmented message.
+    fragmented: bool = false,
     deadline: u64,
     phase: u64,
 }
 
 fn new_client(move socket: Socket, now: u64, phase: u64) -> Client {
-    // Let the gateway see oversized messages in the conformance suite.
-    // A 640-byte WebSocket limit would cause an early 1009 instead of 1003.
-    let config = vein.ws.ConnectionConfig { max_message: 65536, ping_interval_ms: 0 }
+    let config = vein.ws.ConnectionConfig { max_message: MAX_MESSAGE, ping_interval_ms: 0 }
     let ws = vein.ws.Connection.new(socket.id, config, now)
     Client { socket, ws, phase, deadline: now + 5000 }
 }
@@ -78,28 +83,66 @@ fn Client.feed(mut c: Client, data: [u8], now: u64, interval: u64) {
         c.upgrade(now)
         if !c.upgraded { return }
         // Some clients coalesce the first frame with the upgrade request.
-        let tail = std.mem.replace(mut c.head, std.bytes.Bytes.new())
-        c.frames(tail.view_of(), now, interval)
+        c.buffered(now, interval)
+    } else if c.head.len() > 0 {
+        c.head.push_bytes(data)
+        c.buffered(now, interval)
     } else {
-        c.frames(data, now, interval)
+        let used = c.frames(data, now, interval)
+        c.head.push_bytes(data[used..data.len])
     }
 }
 
-priv fn Client.frames(mut c: Client, data: [u8], now: u64, interval: u64) {
+priv fn Client.buffered(mut c: Client, now: u64, interval: u64) {
+    let data = std.mem.replace(mut c.head, std.bytes.Bytes.new())
+    data.consume(c.frames(data.view_of(), now, interval))
+    c.head = move data
+}
+
+// Returns how many bytes were used. The rest is the start of a frame.
+// Vein moves its whole buffer after every frame, so a server that falls behind
+// reads more at once, pays more per frame, and never catches up. Whole audio
+// frames are decoded in place instead. Vein gets everything else, one frame at a time.
+priv fn Client.frames(mut c: Client, data: [u8], now: u64, interval: u64) -> u64 {
+    let at: u64 = 0
+    while at < data.len && !c.closing {
+        let rest = data[at..data.len]
+        match http.ws_decode_frame(rest, MAX_MESSAGE) {
+            .Incomplete => break,
+            .Frame { frame, consumed } => {
+                at += consumed
+                if frame.opcode == 2 && frame.fin && frame.masked && !c.fragmented {
+                    c.accept(.Binary, frame.payload.view_of(), now, interval)
+                    continue
+                }
+                if frame.opcode < 8 { c.fragmented = !frame.fin }
+                c.other(rest[0..consumed], now, interval)
+            },
+            .TooLarge { .. } | .Malformed => {
+                // Vein picks the close code.
+                at = data.len
+                c.other(rest, now, interval)
+            },
+        }
+    }
+    if c.closing { data.len } else { at }
+}
+
+priv fn Client.accept(mut c: Client, opcode: vein.ws.Opcode, payload: [u8], now: u64, interval: u64) {
+    let code = c.audio.accept(opcode, payload, now, c.phase, interval)
+    if code != 0 { c.stop(code, now) }
+}
+
+priv fn Client.other(mut c: Client, data: [u8], now: u64, interval: u64) {
     let events = c.ws.feed_rx(data, now)
     for event in move events {
         match event {
-            .Message { message } => {
-                let code = c.audio.accept(message.opcode, message.payload.view_of(), now, c.phase, interval)
-                if code != 0 { c.stop(code, now); return }
-            },
-            .Close { .. } | .Closed { .. } | .Error { .. } => {
-                // Vein already queued the close response.
-                c.mark_closing(now)
-                return
-            },
+            .Message { message } => c.accept(message.opcode, message.payload.view_of(), now, interval),
+            // Vein already queued the close response.
+            .Close { .. } | .Closed { .. } | .Error { .. } => c.mark_closing(now),
             _ => {},
         }
+        if c.closing { return }
     }
 }
 

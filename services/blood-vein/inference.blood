@@ -35,8 +35,9 @@ struct Model {
 }
 
 // `max_body` also caps requests: the client checks them against it and ignores
-// `max_send_body`. A refused request closes the session.
-priv const H2: http.H2Config = http.H2Config { max_body: MAX_PCM }
+// `max_send_body`. `max_buffered` caps what all streams queue together. A refused
+// request closes the session, so both allow for the most a session can send.
+priv const H2: http.H2Config = http.H2Config { max_body: MAX_PCM, max_buffered: MAX_STREAMS * MAX_PCM }
 
 fn new_model(token: u64) -> Model {
     let socket = Socket { raw: -1, id: token }
@@ -63,8 +64,10 @@ fn Model.dial(mut m: Model, mut poll: std.sys.Poller, cfg: Config, now: u64) nee
     m.deadline = now + MODEL_TIMEOUT_MS
 }
 
+// Each send moves the unsent bytes to the front, so a long queue costs CPU just
+// when there is none to spare. Leave the audio with its session instead.
 fn Model.has_room(m: Model) -> bool {
-    m.link is .Open && m.jobs.len() < MAX_STREAMS && m.socket.tx.len() <= 8_388_608
+    m.link is .Open && m.jobs.len() < MAX_STREAMS && m.socket.tx.len() <= 1_048_576
 }
 
 fn Model.submit(mut m: Model, cfg: Config, client: std.SlotMap.Key<Client>, move batch: Batch, now: u64) -> bool {
