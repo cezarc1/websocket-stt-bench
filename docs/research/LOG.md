@@ -1968,3 +1968,26 @@ Results of what was still running in the 21:25 entry above.
 - **A fix for the token exists on paper.** `Direction::wait` is proved to leave a ready side as it was, so the token could stay until the next `clear` and not be used up by a wait. Not built: it is worth about 1% at most, under the rule's 200 streams.
 - **Next:** `rattle-hc-4` (change 2), which stops the self-waking. It should also remove polls that lose the token. Its prediction stands, and it is compared with `rattle-hc-3`, the best with its proof.
 - **Source:** `results/homelab/profile/rattle-hc-{1,2}-profile-5000` (local).
+
+### 2026-12-28 10:18 — Rattle, `rattle-hc-4`: 4,900 streams, a fifth of the CPU when idle, and the end of the hill climb
+
+- **Image:** change 2 on top of the session proofs, commit `101cbed`, `sha256:97eedb70…`. The node built the target that carries the whole check (`//gateway:gateway`, `ROSETTA=0`), and conformance had 0 failures.
+- **Result:** 4,900 confirmed (two passes, newest p95 149 and 291 ms, limit 350). 5,000 failed once, on newest p95 alone (445 ms). Bounded by the server.
+- **The capacity prediction missed** (0 to 200 more than the best so far, 65%): it is 100 fewer than `rattle-hc-3`. That is one search step, from one search each, so it isn't shown to be slower either.
+- **The CPU prediction held** (under 45% at 1,400 streams, 80%): 21.5% of the core at 1,250, the load where this search began. `rattle-hc-3` used 100% there, as every version before it did at its lowest load. At 4,200 it is 81%, at 4,900 97%.
+- **Kept, as a repaired defect and not as a gain,** as the entry of 02:33 said beforehand.
+- **What it suggests about the self-waking:** it used spare time, and little that the server needed. Taking it away freed the core at low load and moved the limit by nothing that shows.
+- **The hill climb stops here:** three measured versions in a row without a gain (`rattle-hc-2`, `-3`, `-4`). The fifth image is not used.
+
+| Image | What changed | Confirmed at 1 vCPU | Whole program proved |
+|---|---|---:|---|
+| `rattle-first` | untuned | 4,800 | no, it had the Rosetta patch |
+| `rattle-hc-1` | skips the read that finds nothing | 5,200 | no, the library's proof refused it |
+| `rattle-hc-2` | the same, repaired | 5,000 | yes |
+| `rattle-hc-3` | session rules proved | 5,000 | yes |
+| `rattle-hc-4` | waiting requests don't wake themselves | 4,900 | yes |
+
+- **The number for the tables is 4,900,** since that is the code in the tree. 5,000 would be the best of three searches of proved versions, picked after the fact.
+- **Overall gain: 100 streams, 2%, which is no gain by the rule.** What the climb did give: the comparison shows that change 1 lowers latency at the limit, the server rests when it has nothing to do, and the proof now covers the program that was measured.
+- **Exploratory,** like the table's other rows: pods from outside the benchmark were on the node.
+- **Source:** `results/homelab/v2/rattle-hc-4` (local).
