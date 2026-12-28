@@ -1771,3 +1771,27 @@ Results of what was still running in the 21:25 entry above.
 - **Surprise:** by the second round, the weak spot was no longer the code but the evidence for it: the tests, the claims and the exit codes.
 - **Doubts:** still only emulated, and nothing measured under load.
 - **Source:** `services/rattle/BENCHMARK.md`, `services/rattle/tests/`.
+
+### 2026-12-27 22:54 — Rattle's first capacity result: 4,800 streams at 1 vCPU, untuned
+
+- **Question and prediction:** the 21:53 entry (4,000 to 7,000).
+- **Control:** Rust + Tokio, 16 connections, image `lean-only`: 7,400 pass twice (added p50 91 and 90 ms, published run 104 and 101), and 7,600 pass once, which failed in the published run. So the node is comparable and a little faster than when the table was measured. One pass isn't a new edge for Rust. A difference of a few percent between Rattle and the table shouldn't be read as real.
+- **Ran:** `bisect_v2.py rattle --prior 5500`, image `rattle-first` (`sha256:516b8be3…`), by IP, standard layout, 7 attempts, 22:34–22:52. The affinity of the running processes was read from `/proc`: server 0,2, load generator 4-11, inference 12-15.
+
+| Streams | Result | Added p50 | Failed gates |
+|---|---|---|---|
+| 1,400 | pass | 17 ms | |
+| 4,700 | pass | 36 ms | |
+| 4,800 | pass, pass | 42, 44 ms | |
+| 4,900 | fail | 65 ms | newest p95 |
+| 5,100 | fail | 76 ms | newest p95 |
+| 5,500 | fail | 125 ms | error rate, frame p95, newest and oldest p50 and p95 |
+
+- **Confirmed 4,800, first fail 4,900**, bounded by the server. That is 65% of Rust + Tokio's published 7,400 and 2.8 times Python's 1,700. At the edge the median hardly moves, but added p95 goes from 117 to 316 ms.
+- **Predictions:** capacity in range. Idle memory "well below 260 MiB" held: about 1 MiB just after the start, before any session. "Conformance passes on real x86-64 without a change" held: the server's code didn't change, only its image build.
+- **Surprise:** the server used its whole vCPU at 1,400 streams too. So CPU use says nothing about how close it is to its edge, and part of that CPU isn't real work. Two read-only agents looked for the cause in the code; what they found is a hypothesis until it's profiled.
+- **Different from the published setup:**
+  - Cluster DNS ran on the Orin, because the `2080` node, its usual home, is offline. The load generator connects by IP, and Rattle looks the simulator up once, at startup.
+  - metrics-server was down with that node, so the CPU use of unrelated pods wasn't recorded.
+  - `docker/rattle.Dockerfile` got a `bazel shutdown`, because the node's rootless builder shares processes between steps.
+- **Source:** `results/homelab/v2/rattle-control`, `results/homelab/v2/rattle-first` (local). The gateway is commit `29ca26a`.

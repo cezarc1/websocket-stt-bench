@@ -1,6 +1,6 @@
 # Rattle: build notes
 
-One task per session on [rattle-async](https://github.com/by77er/rattle-async), HTTP/2 to the inference server. It passes conformance on an Apple Silicon Mac under emulation. **Capacity isn't measured yet.**
+One task per session on [rattle-async](https://github.com/by77er/rattle-async), HTTP/2 to the inference server. It passes conformance on an Apple Silicon Mac under emulation and on the x86-64 bench node. **First working version, untuned: 4,800 streams at 1 vCPU** (two passes; 4,900 fails), bounded by the server. Details: `docs/research/LOG.md`, 2026-12-27 22:54.
 
 | Directory | What it does | Proved |
 |---|---|---|
@@ -44,7 +44,7 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 | `just rattle-build` | Unit tests and the image |
 | `just rattle-test` | Edge cases over sockets, then conformance three times, with the real simulator |
 | `just rattle-proof` | The proof, and the seven broken versions |
-| `just rattle-conformance` | Conformance in Compose |
+| `just conformance rattle` | Conformance in Compose |
 
 `just rattle-proof` takes 10 to 15 minutes the first time. Keep about 15 GB of Docker's disk free for it, and don't build the OxCaml images at the same time on a small disk. `just check` doesn't include these.
 
@@ -77,8 +77,8 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 
 **Remaining gaps**
 
-- Every run was emulated. It hasn't run on a real x86-64 machine, nor without the patch there.
-- Memory is about 260 MiB when idle under Rosetta. Whether it is that much on real hardware isn't known.
-- No capacity, latency or multi-core measurement.
+- It hasn't run without the rattle-async patch on real x86-64, where the patch shouldn't be needed.
+- It uses its whole vCPU even at 1,400 streams. The cause isn't confirmed yet.
+- No measurement at 2 vCPU, and none of memory under load. Idle memory is about 260 MiB under Rosetta and about 1 MiB on the node.
 - Nobody here has bootstrapped the compiler.
-- Not in `just check`, `scripts/doctor.sh`, CI, the charts or the top-level README.
+- Not in `just check`, `scripts/doctor.sh`, CI or the top-level README.
