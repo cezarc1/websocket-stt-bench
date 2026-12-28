@@ -752,7 +752,8 @@ async fn a_flooded_session_keeps_sending_on_schedule() {
     );
 
     // Throughout it the flooded session stayed on schedule, so one frame per
-    // 20 ms went out inside the window.
+    // 20 ms went out inside the window. On a slow machine the backlog is still
+    // being read after the last planned frame, so the window ends there.
     let frames = frames_of(&attempt, FLOODED);
     assert_eq!(
         frames.len() as u64,
@@ -774,9 +775,14 @@ async fn a_flooded_session_keeps_sending_on_schedule() {
         lags_of(&attempt, &plan, NEIGHBOUR).iter().max().unwrap(),
     );
     assert_on_schedule("flooded session", &lags);
+    let sending_us = u64::from(last.min(frames[frames.len() - 1].attempt_us) - first);
     assert!(
-        sent_during_flood + 3 >= window_us / 20_000,
-        "only {sent_during_flood} frames sent during a {window_us} us flood"
+        sending_us >= 300_000,
+        "only {sending_us} us of sending overlaps the flood"
+    );
+    assert!(
+        sent_during_flood + 3 >= sending_us / 20_000,
+        "only {sent_during_flood} frames sent in the {sending_us} us of sending during the flood"
     );
 
     // The neighbour never noticed.

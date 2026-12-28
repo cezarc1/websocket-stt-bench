@@ -10,8 +10,8 @@ the others, and recording the result honestly. Inspired by Karpathy's
 The output for a new runtime is three artifacts, in priority order:
 
 1. A gateway that is an **exact black box** — indistinguishable from every other
-   gateway through the shared WebSocket protocol (`just conformance` is the
-   judge).
+   gateway through the shared WebSocket protocol (`just conformance
+   <server>` is the judge).
 2. A **comparable capacity number** (sessions/vCPU at 1 and 2 vCPU) produced by
    the *identical* measurement methodology as every other runtime.
 3. An **Agent Build Log** — how much autonomous debugging the runtime needed.
@@ -147,8 +147,10 @@ Kubernetes cluster + the methodology above; homelab specifics are Appendix A.
 
 ### Phase 2 — Conformance (hard gate)
 
-1. `just compose-build` then `just conformance`. Add your service to the
-   `conformance` recipe's compose list and `--service <name>=ws://<name>:<port>/ws/stt`.
+1. `just conformance <server>`, which builds and tests only that server. It finds
+   the server from its `<server>-single` service in `docker-compose.yml`, so the
+   recipe needs no edit. The other servers don't need rebuilding unless you
+   changed something they share (then `just conformance-all`).
 2. All seven cases must pass: partial schema+golden, multi-frame golden,
    invalid-start→1002 (non-JSON, wrong `type`, binary first), invalid-frame→1003
    (0/639/641/10 bytes), flush cadence with per-partial value + seq-continuity
@@ -163,7 +165,7 @@ Kubernetes cluster + the methodology above; homelab specifics are Appendix A.
 2. Aim for the bar "would a senior engineer in this language sign off on it":
    tight modules, narrow interfaces, illegal states unrepresentable where the
    language allows, no fake abstraction, no comment bloat.
-3. Re-run the full local gate (`just <runtime>-check`, `just conformance`).
+3. Re-run the full local gate (`just <runtime>-check`, `just conformance <server>`).
    The cleanup must not regress conformance. Add a regression test for any real
    bug the round uncovered.
 
@@ -219,14 +221,17 @@ Use the language and runtime versions from the measured build in both
 `README.md` and `docs/RESULTS.md`. Define the same label once in
 `analysis/stt_analysis/comparison_chart_gen.py` and add a row to `RUNTIMES`
 (tuple order: `name, sessions@1vCPU, sessions@2vCPU, LOC, dx, dy, ha`;
-`PARETO` is computed automatically), then run it from
-the `analysis/` dir with an explicit out path back to repo `docs/`:
+`PARETO` is computed automatically). Add the server to one group in
+`SESSION_MODELS` and one in `RUNTIME_MODELS`. Run the generator from
+`analysis/` with explicit output paths back to `docs/`.
 `cd analysis && ../.tools/bin/uv run python -m
 stt_analysis.comparison_chart_gen --out ../docs/loc-vs-capacity.png
 --vcpu-out ../docs/capacity-by-vcpu.png
+--runtime-out ../docs/capacity-by-runtime.png
 --concurrency-out ../docs/async-vs-event-loop.png --moves-out
 ../docs/what-moved-the-numbers.png --scaling-out ../docs/scaling-to-4-vcpu.png`.
-The README shows the vCPU, concurrency, code size and scaling charts.
+The README shows capacity by concurrency model and runtime, the async vs.
+event loop comparison, code size and scaling.
 `docs/RESULTS.md` includes code size, scaling and the other before/after comparisons.
 
 ### Phase 8 — Memory, then PR  ([ASK] before opening the PR)
@@ -246,7 +251,7 @@ The README shows the vCPU, concurrency, code size and scaling charts.
 - [ ] `services/<runtime>/` gateway; `just <runtime>-check` green
 - [ ] Wired into `versions.lock.toml`, `doctor.sh`, `docker-compose.yml`,
       `docker/`, Helm `values.yaml`, `images.yml`, `just check` aggregate
-- [ ] `just conformance` green (all 7 cases)
+- [ ] `just conformance <server>` green (all 7 cases)
 - [ ] `/simplify` round done; re-verified no regression
 - [ ] CI image job `success`; deployed; 50-session smoke `err=0`
 - [ ] 1-vCPU bracket `confirmed ↔ borderline ↔ first-solid-fail`
