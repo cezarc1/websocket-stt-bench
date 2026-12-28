@@ -2,29 +2,32 @@
 --
 -- `Moves` is in the contracts of `Flight`'s methods, so each call of the real code is one of these steps.
 from Rattle.stt_core.types use Flight
-from RattleGenerated.Prelude use List, [], false, true, ℕ, ⊤, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use List, [], false, length, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop, take
 
 pub data Event : Type 0 where
-  -- A frame arrived and was kept.
-  hears : Event
-  -- A request began, with these frames.
-  starts : (oldest newest : ℕ) → Event
+  -- A frame arrived and was kept, with these bytes.
+  hears : (frame : List ℕ) → Event
+  -- A request began, with these frames and this audio.
+  starts : (oldest newest : ℕ) (audio : List ℕ) → Event
   -- Nothing changed: a tick that sent nothing, or a frame that was refused.
   skips : Event
   -- `finish` was called: the caller says that the pending request is over.
   ends : Event
 
 abbrev pub Moves : Event → (old new : Flight) → Type 0
-Moves hears old new =
+Moves (hears frame) old new =
     (new.pending ≡ old.pending) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard + 1)
-Moves (starts oldest newest) old new =
+    × (length frame ≡ 640) × (new.audio ≡ old.audio ++ frame)
+Moves (starts oldest newest audio) old new =
     (old.pending ≡ false) × (new.pending ≡ true)
     × (oldest ≡ old.sent + 1) × (oldest ≤ newest) × (newest ≡ old.heard)
     × (new.sent ≡ newest) × (new.heard ≡ old.heard)
+    × (audio ≡ old.audio) × (new.audio ≡ [])
 Moves skips old new =
-    (new.pending ≡ old.pending) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard)
+    (new.pending ≡ old.pending) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard) × (new.audio ≡ old.audio)
 Moves ends old new =
-    (new.pending ≡ false) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard)
+    (new.pending ≡ false) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard) × (new.audio ≡ old.audio)
 
 unfoldable pub History : List Event → (old new : Flight) → Type 0
 History [] old new = new ≡ old
@@ -33,24 +36,29 @@ History (event ∷ later) old new = (next : Flight) × Moves event old next × H
 -- No request begins before `finish` is called.
 unfoldable pub WaitsForEnd : List Event → Type 0
 WaitsForEnd [] = ⊤
-WaitsForEnd (hears ∷ later) = WaitsForEnd later
-WaitsForEnd (starts _ _ ∷ _) = ⊥
+WaitsForEnd (hears _ ∷ later) = WaitsForEnd later
+WaitsForEnd (starts _ _ _ ∷ _) = ⊥
 WaitsForEnd (skips ∷ later) = WaitsForEnd later
 WaitsForEnd (ends ∷ _) = ⊤
 
--- Each batch begins right after the last frame that was sent.
-unfoldable pub Follows : (sent : ℕ) → List Event → Type 0
-Follows _ [] = ⊤
-Follows sent (hears ∷ later) = Follows sent later
-Follows sent (starts oldest newest ∷ later) = (oldest ≡ sent + 1) × (oldest ≤ newest) × Follows newest later
-Follows sent (skips ∷ later) = Follows sent later
-Follows sent (ends ∷ later) = Follows sent later
+-- `sent` is the last frame that went out, and `all` is the audio of every frame that was kept so far, end to end.
+-- Each request begins right after the last frame that was sent, and has the audio of just the frames that it names.
+unfoldable pub Carries : (sent : ℕ) (all : List ℕ) → List Event → Type 0
+Carries _ _ [] = ⊤
+Carries sent all (hears frame ∷ later) = (length frame ≡ 640) × Carries sent (all ++ frame) later
+Carries sent all (starts oldest newest audio ∷ later) =
+    (oldest ≡ sent + 1) × (oldest ≤ newest) × (640 * newest ≤ length all)
+    × (audio ≡ drop (640 * (oldest - 1)) (take (640 * newest) all))
+    × Carries newest all later
+Carries sent all (skips ∷ later) = Carries sent all later
+Carries sent all (ends ∷ later) = Carries sent all later
 
 -- Once a request has begun, no other begins until `finish` is called.
 abbrev pub NeverTwo : Type 0
-NeverTwo = (old new : Flight) (oldest newest : ℕ) (later : List Event)
-    → History (starts oldest newest ∷ later) old new → WaitsForEnd later
+NeverTwo = (old new : Flight) (oldest newest : ℕ) (audio : List ℕ) (later : List Event)
+    → History (starts oldest newest audio ∷ later) old new → WaitsForEnd later
 
--- No frame is skipped between batches, and none is sent twice.
-abbrev pub NoGaps : Type 0
-NoGaps = (old new : Flight) (events : List Event) → History events old new → Follows old.sent events
+-- From a new session on, every request has exactly the frames that it names, and none is skipped or sent twice.
+abbrev pub ExactFrames : Type 0
+ExactFrames = (start new : Flight) (events : List Event)
+    → start.sent ≡ 0 → start.heard ≡ 0 → start.audio ≡ [] → History events start new → Carries 0 [] events

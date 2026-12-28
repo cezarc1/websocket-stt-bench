@@ -1,7 +1,8 @@
 //! Each test chooses the bytes and the times, so none of them depends on a clock or a socket.
 
 use crate::infer::{Failure, read_response};
-use crate::session::{Session, Settings};
+use crate::session::{self, Settings};
+use stt_core::Request;
 
 const SECOND: u64 = 1_000_000;
 const START: &str = "{\"type\":\"start\"}";
@@ -12,6 +13,67 @@ const PING: u8 = 9;
 const PONG: u8 = 10;
 const REPLY: &str =
     "{\"rms\":8323.765219801373,\"zero_crossings\":7,\"checksum\":763539697,\"samples\":1280,\"transcript\":\"quick\",\"audio_bytes\":640}";
+
+/// A session, and the request that it waits for.
+struct Session {
+    inner: session::Session,
+    pending: Option<Request>,
+}
+
+impl Session {
+    fn new(settings: Settings, phase: u64) -> Session {
+        Session { inner: session::Session::new(settings, phase), pending: None }
+    }
+
+    fn output(&self) -> &[u8] {
+        self.inner.output()
+    }
+
+    fn wrote(&mut self, count: usize, now: u64) {
+        self.inner.wrote(count, now);
+    }
+
+    fn has_finished_writing(&self) -> bool {
+        self.inner.has_finished_writing()
+    }
+
+    fn wants_input(&self) -> bool {
+        self.inner.wants_input()
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        self.inner.deadline()
+    }
+
+    fn has_expired(&self, now: u64) -> bool {
+        self.inner.has_expired(now)
+    }
+
+    fn receive(&mut self, bytes: &[u8], now: u64) {
+        self.inner.receive(bytes, now);
+    }
+
+    /// Checks that the request's numbers fit its audio, and gives the audio.
+    fn elapse(&mut self, now: u64) -> Option<Vec<u8>> {
+        let request = self.inner.elapse(now)?;
+        let (batch, audio) = (request.batch(), request.audio().to_vec());
+        assert_eq!(audio.len() as u64, (batch.newest - batch.oldest + 1) * 640);
+        self.pending = Some(request);
+        Some(audio)
+    }
+
+    fn fail(&mut self, now: u64) {
+        self.inner.fail(now);
+    }
+
+    fn awaits_reply(&self) -> bool {
+        self.inner.awaits_reply()
+    }
+
+    fn reply(&mut self, outcome: crate::infer::Outcome, now: u64) {
+        self.inner.reply(self.pending.take().unwrap().over(outcome), now);
+    }
+}
 
 fn session() -> Session {
     Session::new(Settings { cpu_passes: 4, model_delay_ms: 75, flush_interval: SECOND }, 0)
@@ -171,6 +233,20 @@ fn a_late_reply_after_close_says_nothing() {
 }
 
 #[test]
+fn a_lost_request_closes_the_connection() {
+    let mut session = streaming();
+    session.receive(&audio(1), 0);
+    assert!(session.elapse(SECOND).is_some());
+    assert!(session.awaits_reply());
+    session.fail(SECOND + 1);
+    assert!(!session.awaits_reply());
+    assert_eq!(close_code(&mut session, SECOND + 1), 1011);
+    session.receive(&audio(2), SECOND + 2);
+    assert!(session.elapse(2 * SECOND).is_none());
+    assert!(session.has_expired(SECOND + 500_002));
+}
+
+#[test]
 fn a_failed_request_gives_an_error_and_the_next_flush_works() {
     let mut session = streaming();
     session.receive(&audio(1), 100_000);
@@ -185,17 +261,6 @@ fn a_failed_request_gives_an_error_and_the_next_flush_works() {
          \"inflight_gateway_batches\":1,\"gateway_buffer_frames\":1,\"inference_status\":null,\"retryable\":true}"
     );
     assert_eq!(session.elapse(3 * SECOND).unwrap(), vec![2; 640]);
-}
-
-#[test]
-fn a_second_reply_is_ignored() {
-    let mut session = streaming();
-    session.receive(&audio(1), 0);
-    assert!(session.elapse(SECOND).is_some());
-    session.reply(reply(640), SECOND);
-    written(&mut session, SECOND);
-    session.reply(reply(640), SECOND);
-    assert!(session.output().is_empty());
 }
 
 #[test]

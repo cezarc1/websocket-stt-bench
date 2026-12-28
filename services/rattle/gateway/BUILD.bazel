@@ -1,6 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 DEPS = [
+    "//core:stt_core",
     "//protocol:stt_protocol",
     "@rattle//library/std",
     "@rattle_async//kit:async_kit",

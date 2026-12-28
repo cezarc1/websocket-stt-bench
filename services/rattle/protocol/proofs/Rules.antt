@@ -1,0 +1,44 @@
+-- `Quiet` holds of a call that changed little, of one frame, and of one call after another.
+from Rattle.stt_core.types use Flight
+from Rattle.stt_core.specs.Flights use Moves, hears
+from Rattle.stt_protocol.types use session-Session
+from Rattle.stt_protocol.specs.Rules use GoesOn, Hears, KeepsTime, Quiet, Still
+from RattleGenerated.Prelude use List, [], ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from std.Path use refl, subst
+
+pub hears_none : (old new : Flight) → new ≡ old → Hears [] old new
+unfolding Hears
+hears_none old new same = same
+
+pub quiet_still : (old new : session-Session) (now : ℕ) → Still old new → Quiet old new now
+unfolding Hears Quiet
+quiet_still old new now still =
+    ([], (grind only still, grind only still, grind only still, grind only still))
+
+pub quiet_frame : (old new : session-Session) (now : ℕ) (frame : List ℕ) → Moves (hears frame) old.flight new.flight
+    → new.sent ≡ old.sent → GoesOn old new → KeepsTime old new now → Quiet old new now
+unfolding Hears Quiet
+quiet_frame old new now frame step sent goes time = (frame ∷ [], ((new.flight, step, refl), sent, goes, time))
+
+pub quiet_silent : (old new : session-Session) (now : ℕ) → new.flight ≡ old.flight → new.sent ≡ old.sent
+    → GoesOn old new → KeepsTime old new now → Quiet old new now
+unfolding Hears Quiet
+quiet_silent old new now flight sent goes time = ([], (flight, sent, goes, time))
+
+join : (one other : List (List ℕ)) (old middle new : Flight) → Hears one old middle → Hears other middle new
+    → Hears (one ++ other) old new
+unfolding Hears
+join [] other old middle new same rest = subst (λ from. Hears other from new) same rest
+join (frame ∷ later) other old middle new (next, step, rest) after =
+    (next, step, join later other next middle new rest after)
+
+pub quiet_then : (old middle new : session-Session) (now : ℕ) → Quiet old middle now → Quiet middle new now
+    → Quiet old new now
+unfolding Quiet
+quiet_then old middle new now (one, (first, kept, goes, time)) (other, (second, still, on, later)) =
+    (one ++ other, (join one other old.flight middle.flight new.flight first second,
+        grind only (kept, still), grind only (goes, on), grind only (goes, on, time, later)))
+
+-- The same, when little changed before the call.
+pub quiet_after : (old middle new : session-Session) (now : ℕ) → Still old middle → Quiet middle new now → Quiet old new now
+quiet_after old middle new now still quiet = quiet_then old middle new now (quiet_still old middle now still) quiet

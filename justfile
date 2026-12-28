@@ -249,7 +249,7 @@ ocaml-epoll-test:
 rattle-build:
     docker build --platform linux/amd64 --build-arg ROSETTA -t stt-rattle:local -f docker/rattle.Dockerfile .
 
-# Check the proof of services/rattle/core, and that it refuses broken versions (~10 min cold).
+# Check the proofs of the libraries and of services/rattle, and that they refuse broken versions (~25 min cold).
 rattle-proof:
     docker build --platform linux/amd64 --target proof --build-arg ROSETTA=0 -t stt-rattle-proof:local -f docker/rattle.Dockerfile .
 

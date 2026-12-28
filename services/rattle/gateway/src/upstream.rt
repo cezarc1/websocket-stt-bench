@@ -49,10 +49,10 @@ impl Upstream {
         })
     }
 
-    pub async fn infer(&self, handle: &Handle, session: usize, audio: Vec<u8>) -> Outcome {
+    pub async fn infer(&self, handle: &Handle, session: usize, audio: &[u8]) -> Outcome {
         let place = &self.places[session % self.places.len()];
         let mut used = 0;
-        match handle.timeout(TIMEOUT, self.post(handle, place, &audio, &mut used)).await {
+        match handle.timeout(TIMEOUT, self.post(handle, place, audio, &mut used)).await {
             Ok(outcome) => outcome,
             Err(_) => {
                 // The connection may be dead without a sign of it.

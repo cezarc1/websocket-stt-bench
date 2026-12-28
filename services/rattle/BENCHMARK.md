@@ -4,26 +4,28 @@ One task per session on [rattle-async](https://github.com/by77er/rattle-async), 
 
 | Directory | Lines | What it does | No undefined behavior | Does what it should |
 |---|---|---|---|---|
-| `core/` | 74 | Decides when a request starts and which frames it takes | proved | proved |
-| `protocol/` | 606 | Handshake, WebSocket messages, JSON, timer and replies, without IO | proved | unit tests |
-| `gateway/` | 308 | Sockets, clock and HTTP/2 | proved | tests over real sockets |
+| `core/` | 115 | Keeps the audio, and decides when a request starts and which frames it takes | proved | proved |
+| `protocol/` | 664 | Handshake, WebSocket messages, JSON, timer and replies, without IO | proved | two rules proved, the rest unit tests |
+| `gateway/` | 307 | Sockets, clock and HTTP/2 | proved | tests over real sockets |
 
 ## What is proved
 
 **The whole program has no undefined behavior,** such as memory corruption, for any input and any schedule of its threads. Rattle checks this of our code and the libraries together, down to the executable. The image's build runs the check and fails if it doesn't pass. The check needed no change to our code: it had been switched off, and Rattle's stock tactic answers the two goals that were left ([gateway/proofs/Lib.antt](gateway/proofs/Lib.antt)). It says nothing about what the program does. `main` promises nothing more, so a server that panics, hangs or sends nonsense would pass too.
 
-**What `core` does.** For every sequence of calls to `Flight` in [core/src/lib.rt](core/src/lib.rt):
+**Two rules for each session,** for every sequence of calls to `Session` in [protocol/src/session.rt](protocol/src/session.rt). [protocol/RULES.md](protocol/RULES.md) has them in full, with what they leave out:
 
-- After it gives out a batch, it gives out no other until `finish` is called (`NeverTwo`).
-- Each batch begins right after the last frame that was sent, so no frame is skipped or sent twice (`NoGaps`).
-- It refuses a frame only when 1,000 already wait (or after 2⁶⁴ frames), no arithmetic overflows, and no call panics or runs forever.
+1. **One request at a time.** After it gives out a request, a session gives out no other until `reply` is called with that one. Calling it over twice doesn't compile.
+2. **Exactly the frames it names.** A request that names frames `a` to `b` carries the audio of just those, in order. Each request begins right after the last frame that was sent. While the session streams, has room and isn't inside a split message, a whole 640-byte frame at the front of its input is kept, with the bytes that the client masked. A flush that is due sends what waits unless a request is open, and the next one is on the same grid.
 
-The statements are in [core/specs/Flights.antt](core/specs/Flights.antt). `tests/mutants.sh` breaks the code in seven ways, and the proof refuses each.
+`core` proves the same of its own part, and that no arithmetic there overflows and no call panics or runs forever. The statements are in [core/specs/Flights.antt](core/specs/Flights.antt), [protocol/specs/Rules.antt](protocol/specs/Rules.antt) and [protocol/specs/Sessions.antt](protocol/specs/Sessions.antt).
+
+**Broken versions.** `tests/mutants.sh` breaks the code in 45 ways. A proof refuses 42, and the compiler the 3 that misuse a request. The first version of the rules let several through, such as a session that hangs up after one frame, so the rules were made stricter. Two reviews by agents that didn't write them, and these versions, found the holes. The checker didn't, since it only says that the code does what is written.
 
 ## What is only tested
 
-- **That the gateway never overlaps requests.** `finish` takes its caller's word that the request is over. That `session.rt` calls it only then, and that a request has the frames that its batch names.
-- The 1,000 ms grid, and that every session goes on: that it answers, never hangs and never panics.
+- **That a request is over when `connection.rt` says so,** and that the inference server has stopped working on it by then.
+- **The way between the socket and a session:** that all bytes are passed on once and in order, that `receive` skips no message and makes none up, and that `elapse` is called on time.
+- That every session goes on: that it takes a valid upgrade and `start`, answers, never hangs and never panics.
 - What WebSocket, JSON, HTTP and the replies say. The libraries prove more of their own parts than we rely on in any statement of ours.
 
 ## What is trusted
@@ -53,10 +55,10 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 |---|---|
 | `just rattle-build` | Unit tests and the image. On x86-64 Linux, also the check of the whole program |
 | `just rattle-test` | Edge cases over sockets, then conformance three times, with the real simulator |
-| `just rattle-proof` | The proofs of each library and of `core`, and the seven broken versions |
+| `just rattle-proof` | The proofs of each library, of `core` and of `protocol`, and the 45 broken versions |
 | `just conformance rattle` | Conformance in Compose |
 
-`just rattle-proof` takes 10 to 15 minutes the first time. Keep about 15 GB of Docker's disk free for it, and don't build the OxCaml images at the same time on a small disk. `just check` doesn't include these.
+`just rattle-proof` takes about 25 minutes the first time. Keep about 15 GB of Docker's disk free for it, and don't build the OxCaml images at the same time on a small disk. `just check` doesn't include these.
 
 ## Agent Build Log
 
@@ -65,8 +67,8 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 | | |
 |---|---|
 | Runtime | Rattle at `3237c149`, with the libraries pinned in [versions.lock.toml](../../versions.lock.toml) |
-| Production code | 988 lines without comments and blanks: 74 core, 606 protocol, 308 gateway. Plus 67 lines of specs and proofs |
-| Tests | 426 lines of unit tests, 483 lines of tests over sockets, 31 lines that break the core on purpose |
+| Production code | 1,086 lines without comments and blanks: 115 core, 664 protocol, 307 gateway. Plus 386 lines of specs and proofs. The first version had 988 and 67 |
+| Tests | 476 lines of unit tests, 483 lines of tests over sockets, 111 lines that break the code on purpose |
 | Start → first program → first green conformance | 19:55 → 20:17 → 20:34 (39 minutes) |
 | Core proof accepted | 20:37 |
 | Failed conformance runs before the first green | 3, all from the same crash |

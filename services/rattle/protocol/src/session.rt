@@ -3,19 +3,23 @@
 use crate::infer::{Failure, Outcome, Transcription};
 use crate::json;
 use std::mem;
-use stt_core::{Batch, Flight};
+use stt_core::{Batch, FRAME_BYTES, Finished, Flight, Request};
 use wire_core::fragments::streaming::Stream;
 use wire_core::websocket::{self, Opcode};
 use wire_core::{Output, http};
 
-pub const FRAME_BYTES: usize = 640;
+ghost { from Rattle.stt_protocol.specs.Rules use AudioFrame, Fits, Fresh, HasRoom, Keeps, Quiet, Same, Still };
+ghost { from Rattle.stt_protocol.specs.Sessions use Does, listens, replies, sends, waits };
+ghost { from Rattle.stt_protocol.types use Closing, Http, Opened, Streaming };
+ghost { from Rattle.wire_core.types use Binary };
+
 const LARGEST_MESSAGE: u64 = 65_536;
 /// The most that wire-core puts in one frame, with room for the header.
 const OUTPUT_BYTES: usize = 4096 + 16;
-const USUAL_BATCH_BYTES: usize = 50 * FRAME_BYTES;
 
 const PROTOCOL_ERROR: u16 = 1002;
 const UNSUPPORTED_DATA: u16 = 1003;
+const INTERNAL_ERROR: u16 = 1011;
 const INVALID_TEXT: u16 = 1007;
 
 /// How long to wait for the peer to close its side, so that a reset doesn't destroy our last bytes.
@@ -65,13 +69,14 @@ pub struct Session {
     partial_message: Option<Box<Stream>>,
     flight: Flight,
     sent: Option<Sent>,
-    audio: Vec<u8>,
     oldest_at: u64,
     newest_at: u64,
 }
 
 impl Session {
-    pub fn new(settings: Settings, phase: u64) -> Session {
+    pub fn new(settings: Settings, phase: u64) -> Session
+        ensures { Fresh settings phase result }
+    {
         Session {
             settings,
             phase,
@@ -84,7 +89,6 @@ impl Session {
             partial_message: None,
             flight: Flight::new(),
             sent: None,
-            audio: Vec::new(),
             oldest_at: 0,
             newest_at: 0,
         }
@@ -95,7 +99,9 @@ impl Session {
         &self.output[self.written..]
     }
 
-    pub fn wrote(&mut self, count: usize, now: u64) {
+    pub fn wrote(&mut self, count: usize, now: u64)
+        ensures same { Same self.old self.new × Does (listens now []) self.old self.new }
+    {
         self.written += count;
         if self.written < self.output.len() {
             self.give_up = Some(now + STALL);
@@ -112,12 +118,16 @@ impl Session {
     }
 
     /// While this is false, TCP holds the peer back.
-    pub fn wants_input(&self) -> bool {
+    pub fn wants_input(&self) -> bool
+        ensures { HasRoom self.now → length self.now.output ≡ 0 → result ≡ true }
+    {
         self.output.is_empty() && (self.stage != Stage::Streaming || self.flight.has_room())
     }
 
     /// When to call `elapse` next.
-    pub fn deadline(&self) -> Option<u64> {
+    pub fn deadline(&self) -> Option<u64>
+        ensures { self.now.stage ≡ Streaming → (time : ℕ) × (result ≡ Some time) × (time ≤ self.now.flush_due) }
+    {
         match (self.stage, self.give_up) {
             (Stage::Streaming, Some(give_up)) => Some(give_up.min(self.flush_due)),
             (Stage::Streaming, None) => Some(self.flush_due),
@@ -130,25 +140,33 @@ impl Session {
     }
 
     /// Takes bytes from the peer.
-    pub fn receive(&mut self, bytes: &[u8], now: u64) {
+    pub fn receive(&mut self, bytes: &[u8], now: u64)
+        ensures quiet { Quiet self.old self.new now }
+    {
         self.input.extend_from_slice(bytes);
         self.read_input(now);
     }
 
-    /// Flushes if it is time. This gives the audio to send, and then `reply` has to be called once with its outcome.
-    pub fn elapse(&mut self, now: u64) -> Option<Vec<u8>> {
-        if self.stage != Stage::Streaming || now < self.flush_due {
+    /// Flushes if it is time. This gives the request to send, and then `reply` has to be called once it is over.
+    pub fn elapse(&mut self, now: u64) -> Option<Request>
+        ensures flushed {
+            elim result [
+                | Some request ↦ (frames : _) × Does (sends now request frames) self.old self.new
+                | None ↦ Does (waits now) self.old self.new
+            ]
+        }
+    {
+        if !matches!(self.stage, Stage::Streaming) || now < self.flush_due {
             return None;
         }
         let lateness = now - self.flush_due;
         let interval = self.settings.flush_interval;
         // Flushes that were missed don't come later in a burst.
         self.flush_due += (lateness / interval + 1) * interval;
-        let batch = self.flight.tick()?;
-        let audio = mem::take(&mut self.audio);
+        let request = self.flight.tick()?;
         self.sent = Some(Sent {
-            batch,
-            bytes: audio.len(),
+            batch: request.batch(),
+            bytes: request.audio().len(),
             lateness,
             oldest_at: self.oldest_at,
             newest_at: self.newest_at,
@@ -156,19 +174,33 @@ impl Session {
         });
         // There is room again for frames that had to wait.
         self.read_input(now);
-        Some(audio)
+        Some(request)
     }
 
-    pub fn awaits_reply(&self) -> bool {
-        self.flight.is_pending()
+    /// Whether a request is open whose reply matters. Once the session closes, none does.
+    pub fn awaits_reply(&self) -> bool
+        ensures { self.now.stage ≡ Streaming → result ≡ self.now.flight.pending }
+    {
+        self.flight.is_pending() && !matches!(self.stage, Stage::Closing)
     }
 
-    /// Takes the outcome of the pending request, which has to be over.
-    pub fn reply(&mut self, outcome: Outcome, now: u64) {
+    /// The pending request was lost, so no reply can come. This closes the connection, and says so.
+    pub fn fail(&mut self, now: u64)
+        ensures quiet { Does (listens now []) self.old self.new × (self.new.stage ≡ Closing) }
+    {
+        if !matches!(self.stage, Stage::Closing) {
+            self.close(&INTERNAL_ERROR.to_be_bytes(), now);
+        }
+    }
+
+    /// Takes the pending request back, which is over.
+    pub fn reply(&mut self, finished: Finished<Outcome>, now: u64)
+        ensures over { Does replies self.old self.new }
+    {
+        let outcome = self.flight.finish(finished);
         let Some(sent) = self.sent.take() else {
             return;
         };
-        self.flight.finish();
         if self.stage != Stage::Streaming {
             return;
         }
@@ -184,14 +216,16 @@ impl Session {
         self.say(Opcode::Text, self.error(&sent, &failure, now).as_bytes(), now);
     }
 
-    fn read_input(&mut self, now: u64) {
+    fn read_input(&mut self, now: u64)
+        ensures quiet { Quiet self.old self.new now }
+    {
         let mut input = mem::take(&mut self.input);
         let mut at = 0;
         while at < input.len() && self.stage != Stage::Closing {
             if self.stage == Stage::Streaming && !self.flight.has_room() {
                 break;
             }
-            let count = if self.stage == Stage::Http {
+            let count = if matches!(self.stage, Stage::Http) {
                 self.read_request(&input[at..], now)
             } else {
                 match self.read_frame(&mut input[at..], now) {
@@ -217,7 +251,10 @@ impl Session {
     }
 
     /// Gives how many bytes it used, or 0 if it needs more.
-    fn read_request(&mut self, input: &[u8], now: u64) -> usize {
+    fn read_request(&mut self, input: &[u8], now: u64) -> usize
+        requires { self.old.stage ≡ Http }
+        ensures still { Still self.old self.new }
+    {
         let request = match http::parse(input) {
             Ok(Some(request)) => request,
             Ok(None) => return 0,
@@ -251,7 +288,13 @@ impl Session {
     }
 
     /// Gives how many bytes it used, or 0 if it needs more. An error is the code to close with.
-    fn read_frame(&mut self, input: &mut [u8], now: u64) -> Result<usize, u16> {
+    fn read_frame(&mut self, input: &mut [u8], now: u64) -> Result<usize, u16>
+        ensures quiet { Quiet self.old self.new now }
+        ensures keeps {
+            (end : ℕ) (payload : List ℕ) → Fits self.old → AudioFrame input.old end payload
+            → (result ≡ Ok end) × Keeps payload self.old self.new
+        }
+    {
         let first = input[0];
         let is_split = match &self.partial_message {
             Some(message) => message.in_frame() || !message.is_control(first),
@@ -278,7 +321,9 @@ impl Session {
         Ok(frame.consumed)
     }
 
-    fn read_part(&mut self, input: &[u8], now: u64) -> Result<usize, u16> {
+    fn read_part(&mut self, input: &[u8], now: u64) -> Result<usize, u16>
+        ensures quiet { Quiet self.old self.new now }
+    {
         let mut message = self.partial_message.take().unwrap_or_else(|| Box::new(Stream::new()));
         let count = message.consume(input, LARGEST_MESSAGE)?;
         if count > 0 {
@@ -298,8 +343,20 @@ impl Session {
         Ok(count)
     }
 
-    fn read_message(&mut self, opcode: Opcode, payload: &[u8], now: u64) -> Result<(), u16> {
-        if self.stage == Stage::Opened {
+    fn read_message(&mut self, opcode: Opcode, payload: &[u8], now: u64) -> Result<(), u16>
+        ensures quiet { Quiet self.old self.new now }
+        ensures begins {
+            self.old.stage ≡ Opened → result ≡ Ok tt
+            → (self.new.stage ≡ Streaming) × (self.new.flight ≡ self.old.flight)
+                × (self.new.partial_message ≡ self.old.partial_message)
+        }
+        ensures keeps { self.old.stage ≡ Streaming → result ≡ Ok tt → Keeps payload.now self.old self.new }
+        ensures accepts {
+            self.old.stage ≡ Streaming → opcode ≡ Binary → length payload.now ≡ 640
+            → HasRoom self.old → result ≡ Ok tt
+        }
+    {
+        if matches!(self.stage, Stage::Opened) {
             if !matches!(opcode, Opcode::Text) || !is_start(payload) {
                 return Err(PROTOCOL_ERROR);
             }
@@ -311,32 +368,37 @@ impl Session {
             return Err(PROTOCOL_ERROR);
         }
         // `read_input` has made sure of the room.
-        if payload.len() != FRAME_BYTES || !self.flight.hear() {
+        if !self.flight.hear(payload) {
             return Err(UNSUPPORTED_DATA);
         }
-        if self.audio.is_empty() {
-            self.audio.reserve(USUAL_BATCH_BYTES);
+        if self.flight.waiting() == 1 {
             self.oldest_at = now;
         }
         self.newest_at = now;
-        self.audio.extend_from_slice(payload);
         Ok(())
     }
 
-    fn close(&mut self, payload: &[u8], now: u64) {
+    fn close(&mut self, payload: &[u8], now: u64)
+        ensures still { Still self.old self.new }
+        ensures closes { self.new.stage ≡ Closing }
+    {
         self.say(Opcode::Close, payload, now);
         self.give_up.get_or_insert(now + LINGER);
         self.stage = Stage::Closing;
     }
 
     /// Queues one frame, or gives false if it is too long.
-    fn say(&mut self, opcode: Opcode, payload: &[u8], now: u64) -> bool {
+    fn say(&mut self, opcode: Opcode, payload: &[u8], now: u64) -> bool
+        ensures same { Same self.old self.new }
+    {
         self.write(now, |out| {
             websocket::encode(out, opcode, payload);
         })
     }
 
-    fn write<F: FnOnce(&mut Output<'_>)>(&mut self, now: u64, encode: F) -> bool {
+    fn write<F: FnOnce(&mut Output<'_>)>(&mut self, now: u64, encode: F) -> bool
+        ensures same { Same self.old self.new }
+    {
         let mut bytes = [0; OUTPUT_BYTES];
         let mut out = Output::new(&mut bytes);
         encode(&mut out);
@@ -396,7 +458,7 @@ impl Session {
             millis(now - sent.newest_at),
             millis(sent.lateness),
             millis(now - sent.at),
-            self.audio.len() / FRAME_BYTES,
+            self.flight.waiting(),
             status,
             failure.retryable,
         )

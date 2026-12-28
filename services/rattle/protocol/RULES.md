@@ -1,51 +1,51 @@
-# Two rules for a session, before they are proved
+# Two rules for a session
 
-Written before the specs and the proofs, so that a reader can judge what is claimed without reading either. **Nothing here is proved yet** beyond what `core` proves today.
+What the proofs in `core` and `protocol` say, in plain words, for a reader who won't read them. The plain words came first. Two independent reviews then looked for broken servers that satisfy them, and found several. The rules below refuse those, or say that they don't.
+
+A session is the state of one connection. It does no IO: `connection.rt` calls `receive` with bytes that came, `wrote` after bytes went out, `elapse` when time passed, `reply` when a request is over, and `fail` when one was lost.
 
 ## Rule 1: one request at a time
 
-> From the moment a session hands out audio for a request until that request is over, it hands out no other.
+> When `elapse` gives out a request, no later call gives out another until `reply` is called.
 
-**Over** means that the task that sent the request has ended: with an answer, an error, or the 2,000 ms timeout.
+It holds for every sequence of calls (`OneAtATime` in [specs/Sessions.antt](specs/Sessions.antt)). `reply` always ends the request, in every stage of the session.
 
-Where it has to hold:
-
-1. *In the session.* After `elapse` gives out a request, it gives out none until `reply` is called. `receive`, `wrote` and every other public function never give one out, and never mark the pending one as over.
-2. *Between the session and the task.* `reply` can only be called with the ticket that came with that request. The ticket can't be copied or made by anybody else. The task that sends the request holds it, and gives it back when it ends. So a program that replies early doesn't compile.
+The compiler adds to this. `reply` takes a `Finished`, which only `Request::over` makes, and that uses the request up. No request can be copied. So a program that replies twice to one request doesn't compile.
 
 ## Rule 2: exactly the frames it names
 
-> Number the frames that a session accepts 1, 2, 3 and so on, as they come. A request that names frames `a` to `b` carries bytes `640 (a - 1)` to `640 b` of all accepted audio, laid end to end. The first request begins at frame 1, and each later one at the frame after the last that was sent.
+> Number the frames that a session keeps 1, 2, 3 and so on, and lay their audio end to end. A request that names frames `a` to `b` has the bytes from `640 (a - 1)` up to but not including `640 b`. `a` is one more than the last frame that was sent, or 1 at first, and `a ≤ b`. `b` is the last frame that was kept before the request began.
 
-So no frame is missing, repeated, out of order, cut or changed, and the numbers are the right ones. It holds for the audio that `elapse` returns, and for the numbers that the session keeps for its reply.
+So no kept frame is missing, repeated, out of order, cut or changed. This too holds for every sequence of calls (`ExactlyItsFrames`).
 
-*A frame is accepted* when `read_message` gets a binary message of 640 bytes while streaming, and there is room. A rule that said only this much would hold for a session that accepts nothing, so there is a third part:
+A server that keeps nothing or sends nothing would satisfy that much. So the contracts in [src/session.rt](src/session.rt) promise more of each function:
 
-> While fewer than 1,000 frames wait, a 640-byte frame that the session is given is accepted. When a flush is due, audio waits and no request is open, a request is given out.
+- **A frame is kept** (`read_frame`). While the session streams, isn't inside a split message and has fewer than 1,000 frames waiting, a whole WebSocket frame at the front of its input, with 640 bytes of audio, is kept. The audio is what the client masked. The session goes on streaming, and is as ready for the next frame. At most 1,000 frames wait.
+- **Requests go out** (`elapse`). When the flush is due, a request begins unless one is open or no audio waits. Before that, the call changes nothing at all.
+- **The flush becomes due.** It is an interval and the phase after the `start`, and only `elapse` moves it after that: to the first point of the same grid that is later than now. So flushes that were missed don't come in a burst. `deadline` never asks to be woken later than that.
+- **Closing ends it.** A session that closes stays closed, and gives out no request. `wrote` and `reply` never move one to that stage.
+- **The reply's numbers.** The session keeps the frame numbers and the byte count of the request that it gave out, and nothing changes them before `reply`.
 
-## Versions that have to be refused
+The rules are stated with the same definition, `Does`, that the contracts of the real functions use.
 
-| Broken version | Rule |
-|---|---|
-| Refuses every frame | 2, third part |
-| Never sends | 2, third part |
-| Opens a second request while one is open | 1 |
-| `receive` marks the open request as over | 1 |
-| Replies without the ticket, or uses it twice | 1, by the compiler |
-| Drops a frame's bytes but counts it | 2 |
-| Adds a frame's bytes twice | 2 |
-| Puts a new frame before the older ones | 2 |
-| Keeps the audio after it was sent | 2 |
-| Names a range that begins or ends one off | 2 |
-| Keeps other numbers for the reply than it sent | 2 |
+## Broken versions
 
-## What stays assumed
+`tests/mutants.sh` breaks the code in 45 ways, and expects a proof or the compiler to refuse each. Among them are the servers that the reviews came up with, unless the next section lists them.
 
-- **rattle-async runs a task to its end,** and gives back what that task returned. A ticket of another connection isn't told apart: each connection has its own task set, which is plain from `connection.rt`'s one loop.
-- **What "over" means to the inference server.** After a timeout, the task drops its request. That rattle-h2 then cancels it, and that the server stops, isn't proved. If it doesn't, the server can still be working on the old request when the next one comes.
-- **`upstream.rt` sends the bytes that it was given.** It passes them to rattle-h2 in one call. What rattle-h2 proves of its frames isn't tied to our rule.
-- **WebSocket decoding.** That the 640 bytes are what the client sent rests on `wire-core`.
-- **The text of the reply.** That the JSON shows the kept numbers is tested.
+## What isn't proved
+
+**Of a session:**
+
+- **From the socket to `read_frame`.** That `receive` goes through all of its input, once and in order. One that skips a frame satisfies both rules, since the frame was never kept, and so does one that keeps a frame that nobody sent. The same goes for input that waits while 1,000 frames do. Tests cover this.
+- **That a session streams at all.** That a valid upgrade and a valid `start` are accepted, and that it closes only for a good reason. A message in fragments has no promise either.
+- **When it gives up on its peer.** That a session expires only after its peer has taken no bytes for 5 s, or hasn't closed in time, and that `deadline` isn't needlessly early.
+- **The replies.** That there is one for each request, what the JSON says, and that it shows the kept numbers.
+- **That calls return.** `core` can't panic or loop, but `protocol` may. The rules speak of calls that returned.
+
+**Of what is around it:**
+
+- **A reply too early.** `Request::over` can be called while the server still works. That `connection.rt` calls it only after `infer` has returned is plain from its two lines, and not proved. Nor can the compiler tell a request of this session from one of another, or of a `Flight` made on the side. `connection.rt` has one session and one set of requests.
+- **What "over" means to the inference server.** After a timeout, a lost connection or an overlong response, the task drops its exchange. That rattle-h2 then cancels it, and that the server stops, isn't proved. If it doesn't, the server can still work on the old request when the next one comes.
+- **`connection.rt` drives the session.** That it passes on all bytes in order, waits for `deadline`, and starts one `infer` with the request that it got. If the task of a request panics, it calls `fail`, and the connection closes with 1011. Audio that waited is lost.
+- **`upstream.rt` sends the bytes that it was given,** once. It passes them to rattle-h2 in one call, and doesn't try again. What rattle-h2 proves of its frames isn't tied to our rule.
 - Everything in `BENCHMARK.md` under "What is trusted".
-
-Neither rule says when a request goes out, or that the session goes on at all. The 1,000 ms grid stays tested.

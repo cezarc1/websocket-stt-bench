@@ -1865,3 +1865,19 @@ Results of what was still running in the 21:25 entry above.
 - **Does the whole check catch anything?** A read that claims one byte more than it got, and an unchecked read past the end of a buffer, are both refused. An index that always panics passes, as it should: a panic isn't undefined behavior.
 - **`rattle-hc-2`:** change 1 repaired, without the Rosetta patch, built with the whole check. *Prediction: 5,100 to 5,300 streams (75%), the same as `rattle-hc-1` within a step. The repair takes a lock per read where the first version had an atomic flag.* This isn't a new gain to claim. It replaces an unverified number with one for the code that was checked.
 - **Source:** `results/homelab/rattle-logs/proof-1/` (local), `services/rattle/BENCHMARK.md`.
+
+### 2026-12-28 02:20 — Rattle: two rules about what a session does are proved
+
+- **Question** (owner's): can the implementation be formally verified? The last entry covered memory safety. This one covers what the server does with audio and requests.
+- **Proved, for every sequence of calls to a session:** it has one request open at a time, and each request carries exactly the audio of the frames that it names. Also that a whole audio frame is kept while there is room, that a due flush sends what waits, and that the next flush is on the same grid. In plain words, with what is left out: `services/rattle/protocol/RULES.md`.
+- **The code changed a little to make this provable.** The core now holds the audio together with the counters. A request is a value that can't be copied, and `reply` takes it back. If a request's task panics, the connection now closes with 1011. Before, the client got an `error` message and the session went on.
+- **A passing proof wasn't enough, four times over.** The checker says only that the code does what is written.
+  - A review of the plain words, before any proof, found six ways to satisfy them with a broken server.
+  - Of the first 31 broken versions, 29 were refused. The proof accepted a flush before its time and a decoded frame that is dropped.
+  - A second review, of the accepted specs, found more. The worst: a session that hangs up after its first frame, and a `reply` that turns the flush off for good.
+  - The same reviewer's second look found a stale entry in the script of broken versions, and two smaller gaps.
+  - Each was closed in the rules or is listed as not proved. All 45 broken versions are refused now, 42 by a proof and 3 by the compiler.
+- **Still not proved:** that `receive` goes through all input once and in order, that a valid `start` is accepted, what the replies say, that calls return, and everything in `connection.rt` and `upstream.rt` beyond memory safety.
+- **Checked so far** in a container on a Mac, against the proof variant of the libraries: `core`, `protocol` and the whole server accepted, unit tests, 16 socket tests, conformance three times. The build of `rattle-hc-3` on the node is the check from clean sources.
+- **`rattle-hc-3`:** this change on top of `rattle-hc-2`. *Prediction: the same capacity within 100 streams (80%).* No copy or allocation was added to the path of the audio. It isn't meant as a gain.
+- **Source:** `services/rattle/protocol/specs/`, `services/rattle/protocol/proofs/`, `services/rattle/tests/mutants.sh`.

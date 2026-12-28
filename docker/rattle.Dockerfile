@@ -2,7 +2,7 @@
 #
 # Everything but Debian's packages comes in by commit or checksum, and the steps that compile, test or prove have no network.
 # An image for real x86-64 is built only if Rattle's check of the whole program passes. `--target proof` checks each
-# library alone, with a clearer error, and that the proof of services/rattle/core refuses broken versions.
+# library alone, with a clearer error, and that broken versions of our own code are refused.
 ARG DEBIAN_RUNTIME_IMAGE="debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
 
 FROM ${DEBIAN_RUNTIME_IMAGE} AS toolchain
@@ -62,8 +62,10 @@ RUN --network=none bazel build @rattle_async//core:async_core @rattle_async//kit
 RUN --network=none bazel build @rattle_h2//core:h2_core @rattle_h2//server:rattle_h2 \
   @rattlewire//wire-core:wire_core @rattle_transport//transport:rattle_transport
 COPY --chown=dev:dev services/rattle/core ./core/
+COPY --chown=dev:dev services/rattle/protocol ./protocol/
+COPY --chown=dev:dev services/rattle/gateway ./gateway/
 COPY --chown=dev:dev services/rattle/tests/mutants.sh ./tests/
-RUN --network=none bazel build //core:stt_core
+RUN --network=none bazel build //core:stt_core //protocol:stt_protocol
 RUN --network=none tests/mutants.sh bazel
 
 # The image's executable is the one that the check of the whole program gives, unless this is for a Mac.

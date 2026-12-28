@@ -1,0 +1,11 @@
+-- The bytes on the wire have one meaning, so the frame that the decoder gives is the one that `AudioFrame` describes.
+from Rattle.wire_core.specs use Body
+from native.List use ext_get_or
+from RattleGenerated.Prelude use List, ℕ, ◌≡◌
+
+-- As `body_unique` in `wire-core`, whose proofs can't be imported.
+pub body_unique : (xs a b : List ℕ) (e f : ℕ) → Body xs e a → Body xs f b → (e ≡ f) × (a ≡ b)
+body_unique xs a b e f x y =
+    let start : x.0 ≡ y.0 = grind only (x.1, y.1) in
+    let stop : e ≡ f = grind only (x.1, y.1) in
+    (stop, ext_get_or 0 _ _ (grind_qf) (λ j inside. grind (x.4 j, y.4 j)))

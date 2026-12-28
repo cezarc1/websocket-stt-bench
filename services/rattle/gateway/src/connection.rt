@@ -8,7 +8,8 @@ use std::future::pending;
 use std::net::Shutdown;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use stt_protocol::infer::{Failure, Outcome};
+use stt_core::Finished;
+use stt_protocol::infer::Outcome;
 use stt_protocol::session::{Session, Settings};
 
 pub async fn run(
@@ -28,7 +29,7 @@ pub async fn run(
     let mut buffer = [0; 4096];
     let mut session = Session::new(settings, phase);
     // It never holds more than one request, and cancels it when this task ends.
-    let mut requests = handle.set::<Outcome>();
+    let mut requests = handle.set::<Finished<Outcome>>();
     let mut is_shut = false;
     loop {
         if session.has_finished_writing() && !is_shut {
@@ -71,18 +72,17 @@ pub async fn run(
                 if session.has_expired(now()) {
                     return;
                 }
-                if let Some(audio) = session.elapse(now()) {
+                if let Some(request) = session.elapse(now()) {
                     let (handle, upstream) = (handle.clone(), upstream.clone());
-                    requests.spawn(async move { upstream.infer(&handle, number, audio).await });
+                    requests.spawn(async move {
+                        let outcome = upstream.infer(&handle, number, request.audio()).await;
+                        request.over(outcome)
+                    });
                 }
             }
-            Either::Second(Either::Second(outcome)) => {
-                let outcome = match outcome {
-                    Some(Ok(outcome)) => outcome,
-                    _ => Err(Failure::connection("inference request was canceled")),
-                };
-                session.reply(outcome, now());
-            }
+            Either::Second(Either::Second(Some(Ok(finished)))) => session.reply(finished, now()),
+            // The request's task panicked, and the request is lost with it.
+            Either::Second(Either::Second(_)) => session.fail(now()),
         }
     }
 }
