@@ -1703,3 +1703,26 @@ Owner asked for a repo a human can read, with the detail kept for agents. Nothin
 - Corrected: "how the server is written matters more than the language". Within a language the event loop is worth about 1.5×, but within async tasks the languages spread 4.4× (Python 1,700, Rust 7,400). Finding 1 reworded.
 - Corrected: "fixing the load generator raised every number by 8–102%". That step also upgraded k3s (open surprise 2), so the README now cites the clean case instead: Bun, same image, 3,900 by name and 5,900 by address.
 - Corrected: "a second vCPU never gave 2×" is limited to the seven servers with a measured edge at both sizes; Rust/mio and C++ are lower bounds at 2 vCPU.
+
+### 2026-12-28 02:50 — Blood, 1 vCPU: 1,650 → 8,700, and both limits were refused requests
+
+Question: how many sessions does the Blood gateway hold as first written, and what stops it?
+
+Expected: about 2,000 for the first version, from 200 streams on its one HTTP/2 connection at ~100 ms per request.
+
+Ran: `bisect_v2.py bloodVein`, harness-v2 images, `--connect-by-ip`. Campaigns `blood-1vcpu-baseline` (source `1095524`, image `blood-baseline`, sha256:4fdb13b8) and `blood-1vcpu-pool` (`c2896fc`, `blood-pool`, sha256:01f4f996). Same node, node shared by turns with the Rattle and rust-sync work.
+
+| Image | Confirmed | First fail | Gateway CPU there | newest p50 / p95 | Failing gate |
+|---|---:|---:|---:|---:|---|
+| `blood-baseline` | 1,650 | 1,700 | 0.29 cores | 101 / 127 ms | error rate, 8 sessions closed |
+| `blood-pool` | 8,700 | 8,800 | 1.0 cores | 150 / 188 ms | error rate, 1 session closed |
+
+- Baseline: all requests shared one connection and the simulator allows 200 at a time. Two of three simulator replicas got nothing. The closures came in one burst. The close code isn't recorded, so the stream limit is an inference, though the pool removed it.
+- Pool: every latency gate still passes at 8,800 and 9,300. The sessions that failed right after starting stopped at frame 103. 102.4 frames is 65,536 bytes, our `max_body`. Blood's HTTP/2 client checks requests against `max_body` and ignores `max_send_body`, so any batch over 2.05 s was refused and the session closed with 1013. A busy server skips a tick, the next batch is two ticks long, and the session dies.
+- Reproduced without load: a 3 s backlog behind a slow request closes with 1013. Fixed in `12e2eaa` with a unit test and an end-to-end test. The bug was in the first version too, hidden behind the stream limit.
+
+Surprise: neither limit was the event loop. Conformance passed throughout, because it never opens 200 requests or misses a tick.
+
+Doubts: past saturation the closures relieve the server, so the 8,800–13,500 points say nothing about how it degrades. At 8,700 the CPU is already full, so the fix alone may move the edge only a little.
+
+Next, queued: `blood-bigbatch` = the fix plus one read per wakeup plus clients changed in place. Those two cut CPU by about 40% in a local container at 1,000 sessions. Prediction: confirmed between 10,500 and 13,000 (60%), stopped by newest p50 rather than errors (70%).
