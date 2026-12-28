@@ -1781,3 +1781,14 @@ Corrections to the 06:50 entry above, which was also written at about 06:25, not
 - The original version wasn't measured at 2 vCPU. It ran one thread at 0.29 cores and stopped on its stream limit, so a second CPU had nothing to do.
 
 Next, queued: `blood-loops` at 1 vCPU, then 2 vCPU. Prediction: 1 vCPU confirmed 12,800–13,800 (60%). 2 vCPU ends on the harness, not on Blood (85%), with Blood under 1.6 cores there (65%).
+
+### 2026-12-28 09:00 — Blood, final build: 13,000 at 1 vCPU, at least 13,300 at 2
+
+Ran: `blood-loops` (`7e506cb`, sha256:5aa7c442), campaigns `blood-1vcpu-loops` (9 attempts) and `blood-2vcpu-loops` (14). In-cluster conformance passed first, with one loop. Two loops were checked locally only.
+
+- 1 vCPU: confirmed 13,000 (newest p50 / p95 154–156 / 194–197 ms, about 550 MiB). 13,100 split, one pass and one OOM with loadgen lag of 18 ms. 13,200, 13,500, 14,000 and 14,900 all OOM, with loadgen lag inside its limit. So the limit just above 13,000 is Blood's own, which corrects my 06:40 reading of 12,800 as a harness limit. In the prediction.
+- 2 vCPU: 13,300 passed twice. All 8 attempts from 13,400 to 14,700 were INVALID for loadgen lag. Ends on the harness, as predicted. The CPU half was wrong: I said under 1.6 cores and it used all 2.0.
+- 13,000 against 12,800 is noise. Unmasking in place didn't measurably raise the ceiling.
+- 500 buffered frames per client at 13,100 clients is 4.2 GB, about the pod's 4 GiB. The cap can't prevent an OOM at this size. Not changed: a lower cap would close clients sooner, and that is a choice about behaviour, not a speedup.
+
+Checks on the final code: blood-check, harness-test, analysis-check, conformance native and in Docker, with one loop and two. `just check` stops at doctor here, because this Mac has just 1.60.0 and the lockfile pins 1.40.0. The other languages' checks weren't run. Their code is unchanged on this branch.

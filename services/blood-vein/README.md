@@ -1,6 +1,6 @@
 # Blood + Vein
 
-Can an agent build the same gateway in Blood and get the protocol right? It passes conformance on macOS and in Linux containers. Capacity work is in progress and logged in [the research log](../../docs/research/LOG.md).
+Can an agent build the same gateway in Blood and get the protocol right? It passes conformance on macOS and in Linux containers. It held 13,000 streams on 1 vCPU, up from 1,650 for the first version. [Benchmark notes](BENCHMARK.md) have the details and [the research log](../../docs/research/LOG.md) has every run.
 
 From the repo root on Apple Silicon with Clang 16+, Rust, Git and just installed, run
 
@@ -38,3 +38,7 @@ Clients live in a `SlotMap` and are changed in place. Its keys are generational 
 - The fourth was a collapse. At 10,400 clients the server ran normally for 25 seconds, fell behind, and then closed 6,434 clients at once. A profile at a healthy load showed neither cause. I had to overload it on purpose, and then one library call was 65% of the CPU. The mass close came from the HTTP/2 client refusing requests past 8 MB queued. The limit is documented and the error has its own code, but the gateway discarded the error and treated every refusal as fatal.
 - Taking a client out of the map, changing it and putting it back was the natural way to satisfy ownership. It also copied the whole WebSocket state twice per audio frame. The compiler and lint said nothing. `perf` with a `--symbols` build found it.
 - `blood show`, `blood map --sig` and `blood guide` made it quick to read library source without leaving the shell. The compiler also refused a mutation through a call result because the write could be lost on a copy.
+- After that fix, 12,900 clients still ran the pod out of memory once the server fell behind. No single function was to blame. I unmasked audio straight into the session buffer, which recovers faster locally but moved the ceiling only within noise.
+- One loop per thread took about ten lines. The compiler wouldn't let a worker drop an I/O error, so each loop's failure had to be handled. No loop shares state, so there were no locks to get wrong.
+- The type system caught local mistakes: moved values, ignored errors, writes to copies. All of the big capacity bugs were about behaviour under load: a peer's stream limit, a misleading setting, scan order, quadratic parsing and memory. None was a type error, and conformance passed with every one of them.
+- Human involvement: the assignment and one approval to push test images and scale the test deployment. No human wrote or debugged code.
