@@ -2,13 +2,14 @@
 
 mod audio;
 mod config;
-mod edge;
+mod framing;
 mod http;
 mod inference;
 mod protocol;
 mod server;
 mod session;
 mod socket;
+mod wire;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener as StdListener, ToSocketAddrs};
