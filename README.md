@@ -28,11 +28,11 @@ On one vCPU that leaves us just **2 microseconds of CPU time per frame** on aver
 
 So, how many concurrent clients can we serve before we violate our SLO?
 
-![Bars show concurrent streams on 1 vCPU, colored by how each server handles a session. Dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled 11,400 streams on 1 vCPU. OCaml 5.4.1 and OxCaml 5.2.0+ox shared a custom epoll loop and handled 9,700 and 9,600 streams respectively. C++23 with uWebSockets handled 8,700.](docs/capacity-by-vcpu.png)
+![Bars show concurrent streams on 1 vCPU, colored by how each server handles a session. Dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled at least 13,200 streams on 1 vCPU and 12,400 on 2. OCaml 5.4.1 and OxCaml 5.2.0+ox shared a custom epoll loop and handled 9,700 and 9,600 streams respectively. C++23 with uWebSockets handled 8,700.](docs/capacity-by-vcpu.png)
 
 ![Same measurements. Rust and C++ compile ahead of time without a garbage collector. OCaml, OxCaml and Go compile ahead of time with one. Bun, Java, Scala and Elixir run on VMs with a JIT and garbage collection. Both Python builds use an interpreter and garbage collection.](docs/capacity-by-runtime.png)
 
-![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and 11,400 in 948 lines with mio.](docs/loc-vs-capacity.png)
+![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and at least 13,200 in 1,197 lines with mio.](docs/loc-vs-capacity.png)
 
 ## How I'd read these charts
 
@@ -60,7 +60,7 @@ Why might this matter? @ 500K audio frames per second, even a little bookkeeping
 
 Of course, now we also have our own timer queue for the agents to test and maintain. [No such thing as a free lunch](https://cezarcocu.com/blog/will-abstractions-survive/) :-)
 
-![Agent-written event loops handled 64% more streams in OCaml 5.4.1, 54% more in Rust 1.95.0 and 50% more in OxCaml 5.2.0+ox than the corresponding async implementations.](docs/async-vs-event-loop.png)
+![Agent-written event loops handled 64% more streams in OCaml 5.4.1, at least 78% more in Rust 1.95.0 and 50% more in OxCaml 5.2.0+ox than the corresponding async implementations.](docs/async-vs-event-loop.png)
 
 ## Rust vs. Python
 
@@ -90,7 +90,7 @@ Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest l
 
 | Server                                                             | Concurrency model          |     1 vCPU |      2 vCPUs | Lines of code |
 |--------------------------------------------------------------------|----------------------------|-----------:|-------------:|--------------:|
-| [Rust 1.95.0 / `mio` (two threads)](services/rust-sync)            | agent-written event loop   | **11,400** |     ≥ 12,400 |           948 |
+| [Rust 1.95.0 / `mio` (two threads)](services/rust-sync)            | agent-written event loop   | **≥ 13,200** |  12,400§ |         1,197 |
 | [OCaml 5.4.1 / custom epoll loop](services/ocaml-epoll)            | agent-written event loop   |      9,700 |            — |           985 |
 | [OxCaml 5.2.0+ox / custom epoll loop](services/ocaml-oxcaml-epoll) | agent-written event loop   |      9,600 |            — |           980 |
 | [C++23 / uWebSockets](services/cpp23-uwebsockets)                  | event loop callbacks       |      8,700 |     ≥ 12,600 |         1,303 |
@@ -106,8 +106,9 @@ Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest l
 | [Python 3.15.2 with the GIL / FastAPI](services/python-fastapi)    | async tasks                |      1,700 |        3,000 |           597 |
 | [Elixir 1.19.5 / Phoenix](services/elixir-phoenix)                 | actors                     |      1,700 |        2,900 |           801 |
 
-- **≥** The server passed once at this load before the load generator hit its limit.
+- **≥** The server passed at this load before the load generator hit its limit.
 - **—** The event loop or scheduler runs on a single thread.
+- **§** On 2 vCPUs this server fails on [short bursts of errors](services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1), not on CPU. It also had a second round of tuning on December 28 that most of the others didn't get.
 - **†** The server ran with a [tuned deployment setting](docs/RESULTS.md#the-rows-that-depend-on-a-setting).
 - **‡** Added on December 28, after the charts. [What its proofs cover, and what they don't](docs/RESULTS.md#rattle-the-one-with-proofs).
 

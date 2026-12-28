@@ -17,6 +17,8 @@ pub(crate) const LISTENER: Token = Token(0);
 /// Connection ids start at 2 so they never collide with the `LISTENER`/`RESULT` tokens.
 pub(crate) const RESULT: Token = Token(1);
 const FIRST_CONN_ID: usize = 2;
+/// About 100 frames: more than a client sends between two reads unless the server is stalled.
+const SCRATCH_BYTES: usize = 64 * 1024;
 const IDLE_CAP: Duration = Duration::from_secs(1);
 
 enum Source {
@@ -63,6 +65,8 @@ pub(crate) struct Server {
     conns: ConnMap,
     timers: Timers,
     spares: Spares,
+    /// Every connection reads through this, so the bytes stay in cache until they are unmasked.
+    scratch: Box<[u8]>,
     next_id: usize,
 }
 
@@ -83,6 +87,7 @@ impl Server {
             conns: ConnMap::default(),
             timers: BinaryHeap::new(),
             spares: Spares::default(),
+            scratch: vec![0; SCRATCH_BYTES].into_boxed_slice(),
             next_id: FIRST_CONN_ID,
         }
     }
@@ -111,6 +116,7 @@ impl Server {
                                 event.is_readable() || peer_closed,
                                 peer_closed,
                                 event.is_writable(),
+                                &mut self.scratch,
                             );
                             if matches!(outcome, Outcome::Close) {
                                 closing.push(id);

@@ -1,4 +1,4 @@
-use std::io::ErrorKind as IoErrorKind;
+use std::io::{ErrorKind as IoErrorKind, Read};
 use std::time::Instant;
 
 use mio::net::TcpStream;
@@ -12,11 +12,12 @@ use crate::config::{
     Config, FRAME_BYTES, INFERENCE_TIMEOUT, REASON_BAD_FRAME_SIZE, REASON_NEED_START,
     REASON_TEXT_AFTER_START,
 };
-use crate::edge::ShortReadStream;
+use crate::framing::{Framer, Piece};
 use crate::http::{self, Route};
 use crate::inference::InferError;
 use crate::protocol::{ERROR_TYPE, ErrorMessage, InferResponse, PARTIAL_TYPE, PartialMessage};
 use crate::socket::Socket;
+use crate::wire::Wire;
 
 pub enum Outcome {
     Keep,
@@ -29,18 +30,20 @@ pub enum Tick {
     Timeout(f64),
 }
 
-/// Holds several 646-byte frames; tungstenite zero-fills the spare capacity before every read.
-const READ_BUFFER_BYTES: usize = 4096;
+/// `tungstenite` only reads the start message and control frames; it grows this for a larger one.
+const READ_BUFFER_BYTES: usize = 256;
 
-type Ws = WebSocket<ShortReadStream<Socket>>;
+type Ws = WebSocket<Wire>;
 
 pub fn ws_token(id: usize) -> Token {
     Token(id)
 }
 
-struct FrameMeta {
-    seq: u64,
-    received_at: Instant,
+/// The frames buffered since the last flush. Sequence numbers have no gaps, so the ends are enough.
+struct Span {
+    oldest_seq: u64,
+    oldest_at: Instant,
+    newest_at: Instant,
 }
 
 pub struct Batch {
@@ -73,7 +76,10 @@ pub struct Conn {
     ws_writable: bool,
     pending: Option<Pending>,
     audio: AudioBuf,
-    meta: Vec<FrameMeta>,
+    span: Option<Span>,
+    framer: Framer,
+    /// A header or audio frame cut off by the end of the last read; under 648 bytes.
+    carry: Vec<u8>,
     json: Vec<u8>,
     seq: u64,
     next_flush: Instant,
@@ -97,7 +103,9 @@ impl Conn {
             ws_writable: false,
             pending: None,
             audio: AudioBuf::new(),
-            meta: Vec::with_capacity(64),
+            span: None,
+            framer: Framer::default(),
+            carry: Vec::new(),
             json: Vec::with_capacity(512),
             seq: 0,
             next_flush: Instant::now() + config.flush_interval + phase,
@@ -118,9 +126,10 @@ impl Conn {
         readable: bool,
         peer_closed: bool,
         writable: bool,
+        scratch: &mut [u8],
     ) -> Outcome {
         if readable {
-            self.on_readable(reg, peer_closed)
+            self.on_readable(reg, peer_closed, scratch)
         } else if writable {
             self.on_writable(reg)
         } else {
@@ -128,52 +137,108 @@ impl Conn {
         }
     }
 
-    pub fn on_readable(&mut self, reg: &Registry, peer_closed: bool) -> Outcome {
-        let Some(ws) = self.ws.as_mut() else {
-            return self.handshake(reg);
-        };
-        ws.get_mut().rearm(peer_closed);
+    /// `scratch` is shared by all connections and holds nothing between calls.
+    pub fn on_readable(
+        &mut self,
+        reg: &Registry,
+        peer_closed: bool,
+        scratch: &mut [u8],
+    ) -> Outcome {
+        let mut touched_ws = false;
         loop {
-            let msg = match self.ws.as_mut().unwrap().read() {
-                Ok(m) => m,
-                Err(tungstenite::Error::Io(e)) if e.kind() == IoErrorKind::WouldBlock => break,
+            let Some(ws) = self.ws.as_mut() else {
+                return self.handshake(reg);
+            };
+            let carried = self.carry.len();
+            scratch[..carried].copy_from_slice(&self.carry);
+            let room = &mut scratch[carried..];
+            let room_bytes = room.len();
+            let n = match ws.get_mut().socket().read(room) {
+                Ok(0) => return Outcome::Close,
+                Ok(n) => n,
+                Err(e) if e.kind() == IoErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == IoErrorKind::Interrupted => continue,
                 Err(_) => return Outcome::Close,
+            };
+            self.carry.clear();
+            let received_at = Instant::now();
+            let mut bytes = &mut scratch[..carried + n];
+            while let Some(piece) = self.framer.next_piece(&mut bytes, self.started) {
+                match piece {
+                    Piece::Audio(pcm) => self.push_audio(pcm, received_at),
+                    Piece::Other(raw) => {
+                        touched_ws = true;
+                        if let Some(outcome) = self.on_other(raw, received_at) {
+                            return outcome;
+                        }
+                    }
+                }
+            }
+            self.carry.extend_from_slice(bytes);
+            // Under edge-triggered epoll a short read means the socket was drained, so the read that
+            // would only return `EAGAIN` is skipped. Not when the peer closed: this read may have
+            // consumed the FIN and no further edge follows.
+            if n < room_bytes && !peer_closed {
+                break;
+            }
+        }
+        if touched_ws || self.ws_writable {
+            return self.flush_ws(reg);
+        }
+        Outcome::Keep
+    }
+
+    fn push_audio(&mut self, pcm: &[u8], received_at: Instant) {
+        self.seq += 1;
+        self.audio.push(pcm);
+        let span = self.span.get_or_insert(Span {
+            oldest_seq: self.seq,
+            oldest_at: received_at,
+            newest_at: received_at,
+        });
+        span.newest_at = received_at;
+    }
+
+    /// Runs `tungstenite` over bytes that are not a plain audio frame. `Some` ends the connection.
+    fn on_other(&mut self, raw: &[u8], received_at: Instant) -> Option<Outcome> {
+        self.ws.as_mut().expect("open").get_mut().feed(raw);
+        loop {
+            let msg = match self.ws.as_mut().expect("open").read() {
+                Ok(m) => m,
+                Err(tungstenite::Error::Io(e)) if e.kind() == IoErrorKind::WouldBlock => {
+                    return None;
+                }
+                Err(_) => return Some(Outcome::Close),
             };
             match msg {
                 Message::Text(t) if !self.started => {
                     if serde_json::from_str::<crate::protocol::StartMessage>(&t).is_ok() {
                         self.started = true;
                     } else {
-                        return self.close(CloseCode::Protocol, REASON_NEED_START);
+                        return Some(self.close(CloseCode::Protocol, REASON_NEED_START));
                     }
                 }
                 Message::Binary(p) if self.started && p.len() == FRAME_BYTES => {
-                    self.seq += 1;
-                    self.audio.push(&p);
-                    self.meta.push(FrameMeta {
-                        seq: self.seq,
-                        received_at: Instant::now(),
-                    });
+                    self.push_audio(&p, received_at);
                 }
                 Message::Binary(_) if !self.started => {
-                    return self.close(CloseCode::Protocol, REASON_NEED_START);
+                    return Some(self.close(CloseCode::Protocol, REASON_NEED_START));
                 }
                 Message::Binary(_) => {
-                    return self.close(CloseCode::Unsupported, REASON_BAD_FRAME_SIZE);
+                    return Some(self.close(CloseCode::Unsupported, REASON_BAD_FRAME_SIZE));
                 }
                 Message::Text(_) => {
-                    return self.close(CloseCode::Protocol, REASON_TEXT_AFTER_START);
+                    return Some(self.close(CloseCode::Protocol, REASON_TEXT_AFTER_START));
                 }
                 Message::Close(_) => {
-                    let ws = self.ws.as_mut().unwrap();
+                    let ws = self.ws.as_mut().expect("open");
                     let _ = ws.close(None);
                     let _ = ws.flush();
-                    return Outcome::Close;
+                    return Some(Outcome::Close);
                 }
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
         }
-        self.flush_ws(reg)
     }
 
     pub fn on_writable(&mut self, reg: &Registry) -> Outcome {
@@ -192,17 +257,18 @@ impl Conn {
         let lateness = now.saturating_duration_since(self.next_flush).as_secs_f64() * 1000.0;
         self.next_flush += config.flush_interval;
         // One inference in flight per connection.
-        if self.pending.is_some() || self.meta.is_empty() {
+        if self.pending.is_some() {
             return Tick::Keep;
         }
-        let first = &self.meta[0];
-        let last = self.meta.last().expect("non-empty");
+        let Some(span) = self.span.take() else {
+            return Tick::Keep;
+        };
         Tick::Flush(Batch {
-            oldest_seq: first.seq,
-            newest_seq: last.seq,
-            oldest_at: first.received_at,
-            newest_at: last.received_at,
-            frames: self.meta.len() as u64,
+            oldest_seq: span.oldest_seq,
+            newest_seq: self.seq,
+            oldest_at: span.oldest_at,
+            newest_at: span.newest_at,
+            frames: self.seq - span.oldest_seq + 1,
             audio_bytes: self.audio.pcm().len() as u64,
             flush_lateness_ms: lateness,
         })
@@ -211,7 +277,6 @@ impl Conn {
     /// Hands the batch's audio to the caller; `next` collects the frames that follow it.
     pub fn begin_pending(&mut self, batch: Batch, started: Instant, next: AudioBuf) -> AudioBuf {
         self.pending = Some(Pending { batch, started });
-        self.meta.clear();
         std::mem::replace(&mut self.audio, next)
     }
 
@@ -264,7 +329,7 @@ impl Conn {
             let _ = reg.deregister(s);
         }
         if let Some(ws) = self.ws.as_mut() {
-            let _ = reg.deregister(&mut ws.get_mut().get_mut().0);
+            let _ = reg.deregister(&mut ws.get_mut().socket().0);
         }
     }
 
@@ -278,7 +343,7 @@ impl Conn {
                 let _ = reg.reregister(&mut stream, ws_token(self.id), Interest::READABLE);
                 let config = WebSocketConfig::default().read_buffer_size(READ_BUFFER_BYTES);
                 self.ws = Some(WebSocket::from_raw_socket(
-                    ShortReadStream::new(Socket(stream)),
+                    Wire::new(Socket(stream)),
                     Role::Server,
                     Some(config),
                 ));
@@ -296,7 +361,7 @@ impl Conn {
                 if self.ws_writable {
                     self.ws_writable = false;
                     let _ = reg.reregister(
-                        &mut ws.get_mut().get_mut().0,
+                        &mut ws.get_mut().socket().0,
                         ws_token(self.id),
                         Interest::READABLE,
                     );
@@ -307,7 +372,7 @@ impl Conn {
                 if !self.ws_writable {
                     self.ws_writable = true;
                     let _ = reg.reregister(
-                        &mut ws.get_mut().get_mut().0,
+                        &mut ws.get_mut().socket().0,
                         ws_token(self.id),
                         Interest::READABLE | Interest::WRITABLE,
                     );
@@ -428,12 +493,7 @@ mod tests {
 
     fn push_frames(conn: &mut Conn, n: usize) {
         for _ in 0..n {
-            conn.seq += 1;
-            conn.audio.push(&[0u8; FRAME_BYTES]);
-            conn.meta.push(FrameMeta {
-                seq: conn.seq,
-                received_at: Instant::now(),
-            });
+            conn.push_audio(&[0u8; FRAME_BYTES], Instant::now());
         }
     }
 
@@ -502,7 +562,7 @@ mod tests {
                 break;
             }
             assert!(matches!(
-                conn.on_ready(reg, true, false, false),
+                conn.on_ready(reg, true, false, false, &mut [0u8; 4096]),
                 Outcome::Keep
             ));
             std::thread::sleep(Duration::from_millis(5));
@@ -533,7 +593,7 @@ mod tests {
     fn pump_until(conn: &mut Conn, reg: &Registry, done: impl Fn(&Conn) -> bool) {
         for _ in 0..200 {
             assert!(matches!(
-                conn.on_ready(reg, true, false, false),
+                conn.on_ready(reg, true, false, false, &mut [0u8; 4096]),
                 Outcome::Keep
             ));
             if done(conn) {
@@ -559,7 +619,7 @@ mod tests {
         client.write_all(&frame[..300]).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         assert!(matches!(
-            conn.on_ready(reg, true, false, false),
+            conn.on_ready(reg, true, false, false, &mut [0u8; 4096]),
             Outcome::Keep
         ));
         assert_eq!(conn.seq, 0);
@@ -578,7 +638,10 @@ mod tests {
             .unwrap();
         let mut closed = false;
         for _ in 0..200 {
-            if matches!(conn.on_ready(reg, true, false, false), Outcome::Close) {
+            if matches!(
+                conn.on_ready(reg, true, false, false, &mut [0u8; 4096]),
+                Outcome::Close
+            ) {
                 closed = true;
                 break;
             }
@@ -601,7 +664,7 @@ mod tests {
         client.shutdown(std::net::Shutdown::Write).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert!(matches!(
-            conn.on_ready(reg, true, true, false),
+            conn.on_ready(reg, true, true, false, &mut [0u8; 4096]),
             Outcome::Close
         ));
     }
@@ -640,7 +703,10 @@ mod tests {
 
         let mut closed = false;
         for _ in 0..200 {
-            if matches!(conn.on_ready(reg, true, false, true), Outcome::Close) {
+            if matches!(
+                conn.on_ready(reg, true, false, true, &mut [0u8; 4096]),
+                Outcome::Close
+            ) {
                 closed = true;
                 break;
             }
@@ -648,5 +714,171 @@ mod tests {
         }
         assert!(conn.started, "start message was not read");
         assert!(closed, "client Close was not processed");
+    }
+
+    /// Stands in for a socket: `tungstenite` reads the script and its replies are recorded.
+    struct Script {
+        input: std::io::Cursor<Vec<u8>>,
+        replies: Vec<u8>,
+    }
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Script {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.replies.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The contract with `tungstenite` reading every byte: the audio accepted and the replies sent.
+    fn reference(input: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+        let script = Script {
+            input: std::io::Cursor::new(input),
+            replies: Vec::new(),
+        };
+        let mut ws = WebSocket::from_raw_socket(script, Role::Server, None);
+        let (mut started, mut audio) = (false, Vec::new());
+        let refused = loop {
+            match ws.read() {
+                Ok(Message::Text(t)) if !started && t.as_str() == r#"{"type":"start"}"# => {
+                    started = true;
+                }
+                Ok(Message::Text(_)) if started => {
+                    break Some((CloseCode::Protocol, REASON_TEXT_AFTER_START));
+                }
+                Ok(Message::Text(_)) => break Some((CloseCode::Protocol, REASON_NEED_START)),
+                Ok(Message::Binary(_)) if !started => {
+                    break Some((CloseCode::Protocol, REASON_NEED_START));
+                }
+                Ok(Message::Binary(p)) if p.len() == FRAME_BYTES => audio.extend_from_slice(&p),
+                Ok(Message::Binary(_)) => {
+                    break Some((CloseCode::Unsupported, REASON_BAD_FRAME_SIZE));
+                }
+                Ok(Message::Close(_)) => {
+                    let _ = ws.close(None);
+                    break None;
+                }
+                Ok(_) => {}
+                Err(_) => break None,
+            }
+        };
+        if let Some((code, reason)) = refused {
+            let reason = reason.into();
+            let _ = ws.close(Some(CloseFrame { code, reason }));
+        }
+        let _ = ws.flush();
+        (audio, ws.get_ref().replies.clone())
+    }
+
+    fn random_frame(rng: &mut impl rand::Rng) -> Vec<u8> {
+        use rand::RngExt;
+        let mut payload = vec![0u8; FRAME_BYTES];
+        rng.fill_bytes(&mut payload);
+        let short = rng.random_range(0..125);
+        match rng.random_range(0..100) {
+            0..70 => masked_frame(0x2, &payload),
+            70..80 => masked_frame(0x9, &payload[..short]),
+            80..84 => masked_frame(0xA, &payload[..short]),
+            // An audio-sized message in two fragments, with a ping between them.
+            84..90 => {
+                let mut out = masked_frame(0x2, &payload[..300]);
+                out[0] &= !0x80;
+                out.extend(masked_frame(0x9, b"mid"));
+                out.extend(masked_frame(0x0, &payload[300..]));
+                out
+            }
+            // 640 bytes with the length in the 8-byte form.
+            90..94 => {
+                let frame = masked_frame(0x2, &payload);
+                let mut out = vec![0x82, 0x80 | 127];
+                out.extend_from_slice(&(FRAME_BYTES as u64).to_be_bytes());
+                out.extend_from_slice(&frame[4..]);
+                out
+            }
+            94 => masked_frame(0x2, &payload[..short]),
+            95 => masked_frame(0x2, &[1u8; 5000]),
+            96 => masked_frame(0x1, b"late text"),
+            97 => masked_frame(0x8, &1000u16.to_be_bytes()),
+            // A fragment left open, so the audio frame behind it is a protocol error.
+            98 => {
+                let mut out = masked_frame(0x2, &payload);
+                out[0] &= !0x80;
+                out
+            }
+            // Audio with a reserved bit set, or without a mask.
+            _ => {
+                let mut out = masked_frame(0x2, &payload);
+                if rng.random() {
+                    out[0] |= 0x40;
+                } else {
+                    out[1] &= !0x80;
+                    out.drain(4..8);
+                }
+                out
+            }
+        }
+    }
+
+    /// Audio frames skip `tungstenite`; this checks that nobody can tell, whatever surrounds them
+    /// and wherever the reads split the stream.
+    #[test]
+    fn any_frame_sequence_is_handled_as_tungstenite_alone_would() {
+        use rand::{RngExt, SeedableRng};
+        let poll = Poll::new().unwrap();
+        for seed in 0..200 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut input = Vec::new();
+            if rng.random_range(0..20) != 0 {
+                input.extend(masked_frame(0x1, br#"{"type":"start"}"#));
+            }
+            for _ in 0..rng.random_range(1..40) {
+                input.extend(random_frame(&mut rng));
+            }
+            if rng.random_range(0..4) == 0 {
+                input.truncate(rng.random_range(1..=input.len()));
+            }
+
+            let (mut conn, mut client) = conn_pair(&poll);
+            upgrade(&mut conn, &mut client, poll.registry());
+            client.write_all(&input).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut scratch = vec![0; rng.random_range(700..3000)];
+            let mut closed = false;
+            for _ in 0..400 {
+                if matches!(
+                    conn.on_ready(poll.registry(), true, true, false, &mut scratch),
+                    Outcome::Close
+                ) {
+                    closed = true;
+                    break;
+                }
+                assert!(conn.carry.len() < 648, "seed {seed}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(closed, "seed {seed}");
+
+            let (audio, replies) = reference(input);
+            assert!(conn.audio.pcm() == audio, "seed {seed}: audio differs");
+            assert_eq!(conn.seq as usize * FRAME_BYTES, audio.len(), "seed {seed}");
+            drop(conn);
+            let mut got = Vec::new();
+            // Closing with input unread resets the connection, so what arrived may be cut short.
+            let whole = client.read_to_end(&mut got).is_ok();
+            assert!(
+                if whole {
+                    got == replies
+                } else {
+                    replies.starts_with(&got)
+                },
+                "seed {seed}: replies differ"
+            );
+        }
     }
 }

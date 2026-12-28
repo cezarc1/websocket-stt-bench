@@ -55,7 +55,8 @@ ELIXIR_PHOENIX = "Elixir 1.19.5 / Phoenix"
 # (name, sessions at 1 vCPU, sessions at 2 vCPU or None, LoC,
 #  label dx_pts, dy_pts, horizontal alignment)
 # 1 vCPU: edges after the 2026-12-17 review fixes, Rust / Tokio after its session
-# loop was rewritten on 12-19 (image lean-only) (co-located, pinned homelab,
+# loop was rewritten on 12-19 (image lean-only), Rust / mio after its copies were
+# removed on 12-28 (image exp3-direct) (co-located, pinned homelab,
 # harness v2, load generator connecting by Service IP; docs/research/LOG.md).
 # Confirmed = passed twice with a fail one step above; PASSED_ONCE below marks
 # the rest. Five servers are shown at a changed deployment setting, see
@@ -64,9 +65,9 @@ ELIXIR_PHOENIX = "Elixir 1.19.5 / Phoenix"
 # `python3 scripts/loc_count.py` (repo root); the rule and the list of excluded
 # infrastructure files are in that script.
 RUNTIMES: list[tuple[str, int, int | None, int, int, int, str]] = [
-    (RUST_MIO, 11400, 12400, 948, -12, -12, "right"),
+    (RUST_MIO, 13200, 12400, 1197, -14, 8, "right"),
     (OCAML, 9700, None, 985, 0, 0, "left"),
-    (OXCAML, 9600, None, 980, 0, 17, "center"),
+    (OXCAML, 9600, None, 980, 14, 0, "left"),
     (CPP_UWS, 8700, 12600, 1303, -10, 0, "right"),
     (RUST_TOKIO, 7400, 10800, 617, 12, 0, "left"),
     (OXCAML_ASYNC, 6400, None, 1930, 10, 0, "left"),
@@ -81,9 +82,10 @@ RUNTIMES: list[tuple[str, int, int | None, int, int, int, str]] = [
 ]
 # One pass at the edge and a fail one step above; the repeat is queued.
 PASSED_ONCE: set[str] = set()
-# 2-vCPU values that are lower bounds: the load generator's send lag, not the
-# server, ended the measurement (attempts above were INVALID, not FAIL).
-LOWER_BOUND_2VCPU = {RUST_MIO, CPP_UWS}
+# Lower bounds: the load generator's send lag, not the server, ended the
+# measurement (attempts above were INVALID, not FAIL).
+LOWER_BOUND_1VCPU = {RUST_MIO}
+LOWER_BOUND_2VCPU = {CPP_UWS}
 # False while the 4-vCPU data below predates the images the other sizes were
 # measured on; the scaling chart mixes sizes, so it is then not drawn.
 FOUR_VCPU_IS_CURRENT = True
@@ -115,7 +117,7 @@ SCATTER_LABELS: dict[str, str] = {
     PYTHON_FT: f"{PYTHON} / FastAPI (both builds)",
 }
 
-RUN_LABEL = "measured 2026-12-17 to 19 on one i9-13900F"
+RUN_LABEL = "measured 2026-12-17 to 28 on one i9-13900F"
 ONE_VCPU, TWO_VCPU = "#2a78d6", "#eb6834"  # validated categorical slots 1-2
 
 DEFAULT_OUT = Path("docs/loc-vs-capacity.png")
@@ -150,8 +152,8 @@ ESTIMATED: dict[str, str] = {}
 NOT_MEASURED_WHY = {
     RUST_TOKIO: "not measured: the curve's {predicted:,.0f} sessions\nis more than this harness can drive",
     CPP_UWS: "not measured: 2 vCPU is already at the\nload generator's limit",
-    RUST_MIO: "not measured: two threads by design, and\n2 vCPU is at the load generator's limit",
 }
+# Rust / mio is left out: it held more on 1 vCPU than on 2, so there is no step to fit.
 SCALING_ORDER = [
     ELIXIR_PHOENIX,
     PYTHON_FT,
@@ -161,7 +163,6 @@ SCALING_ORDER = [
     SCALA_PEKKO,
     RUST_TOKIO,
     CPP_UWS,
-    RUST_MIO,
 ]
 INK, MUTED = "#191919", "#666666"
 CAPACITY_LABEL = "Concurrent connections within the SLO    ·    More is better →"
@@ -209,6 +210,11 @@ RUNTIME_MODELS = [
 ]
 
 
+def at_least(name: str) -> str:
+    """Prefix for a 1-vCPU count that is a lower bound."""
+    return "\u2265 " if name in LOWER_BOUND_1VCPU else ""
+
+
 def render(out_path: Path) -> None:
     """Compare 1-vCPU capacity with code size, highlighting the Pareto frontier."""
     fig, ax = plt.subplots(figsize=(11, 5.7), dpi=150)
@@ -246,7 +252,7 @@ def render(out_path: Path) -> None:
 
         if is_pareto:
             ax.annotate(
-                f"{x:,} streams · {y:,} lines",
+                f"{at_least(name)}{x:,} streams · {y:,} lines",
                 xy=(x, y),
                 xytext=(dx, dy - 13),
                 textcoords="offset points",
@@ -260,9 +266,9 @@ def render(out_path: Path) -> None:
                  fontsize=14, weight="bold", color=INK, pad=16)  # fmt: skip
     ax.set_xlabel(CAPACITY_LABEL, color=INK, fontweight="bold")
     ax.set_ylabel("Lines of code", color=MUTED)
-    ax.set_xlim(0, 12200)
+    ax.set_xlim(0, 14000)
     ax.set_ylim(400, 2050)
-    xticks = range(0, 12001, 2000)
+    xticks = range(0, 14001, 2000)
     yticks = range(600, 2001, 200)
     ax.set_xticks(list(xticks), [f"{x:,}" for x in xticks], fontsize=9.5, color=MUTED)
     ax.set_yticks(list(yticks), [f"{y:,}" for y in yticks], fontsize=9.5, color=MUTED)
@@ -298,7 +304,7 @@ def render(out_path: Path) -> None:
     fig.text(
         0.01, 0.01,
         "Gold means no other server handled as many streams with fewer lines of code.    "
-        "\u2020 Tuned deployment setting.",
+        "\u2020 Tuned deployment setting.   \u2265 Load generator reached its limit.",
         ha="left", va="bottom", fontsize=8.5, color=MUTED,
     )  # fmt: skip
 
@@ -326,22 +332,25 @@ def render_vcpu(out_path: Path, *, by_runtime: bool = False) -> None:
     for i, (name, one, two, *_) in enumerate(rows):
         bar_color, text_color = colors[name]
         ax.barh(i, one, 0.68, color=bar_color, zorder=2)
-        ax.text(one - 110, i, f"{one:,}", ha="right", va="center", fontsize=9.5, zorder=4,
-                color=text_color, fontweight="bold")  # fmt: skip
+        # Keep the count clear of a 2-vCPU dot that lands inside the bar.
+        count_x = min(one, two or one) - (110 if two is None or two > one else 220)
+        ax.text(count_x, i, f"{at_least(name)}{one:,}", ha="right", va="center", fontsize=9.5,
+                zorder=4, color=text_color, fontweight="bold")  # fmt: skip
         if two is None:
             continue
         ax.plot([one, two], [i, i], color=INK, linewidth=1, zorder=3)
         ax.plot(two, i, marker="o", markersize=7, markerfacecolor="white", markeredgecolor=INK,
                 markeredgewidth=1.5, zorder=4)  # fmt: skip
         bound = "\u2265 " if name in LOWER_BOUND_2VCPU else ""
-        ax.text(two + 170, i, f"{bound}{two:,}", ha="left", va="center", fontsize=9, color=INK)
+        ax.text(max(one, two) + 170, i, f"{bound}{two:,}", ha="left", va="center", fontsize=9,
+                color=INK)  # fmt: skip
     names = []
     for name, *_ in rows:
         label = f"{name} / custom epoll loop" if name in (OCAML, OXCAML) else name
         names.append(label + ("\u2020" if name in TUNED else ""))
     ax.set_yticks(range(len(rows)), names, fontsize=10, color=INK)
     ax.set_ylim(len(rows) - 0.4, -0.6)
-    ax.set_xlim(0, 13900)
+    ax.set_xlim(0, 15000)
     ticks = range(0, 12001, 2000)
     ax.set_xticks(list(ticks), [f"{x:,}" for x in ticks], fontsize=9, color=MUTED)
     ax.set_xlabel(CAPACITY_LABEL, color=INK, fontweight="bold")
@@ -392,14 +401,14 @@ def render_concurrency(out_path: Path) -> None:
         ax.plot(b, y, "o", ms=11, color=ONE_VCPU)
         ax.annotate(f"{a:,}", (a, y), xytext=(-12, 0), textcoords="offset points",
                     ha="right", va="center", fontsize=12, color=MUTED)  # fmt: skip
-        ax.annotate(f"{b:,}", (b, y), xytext=(12, 0), textcoords="offset points",
+        ax.annotate(f"{at_least(loop)}{b:,}", (b, y), xytext=(12, 0), textcoords="offset points",
                     va="center", fontsize=12, color=INK)  # fmt: skip
-        ax.text(1, y, f"{b / a - 1:+.0%}", transform=ax.get_yaxis_transform(),
+        ax.text(1, y, f"{at_least(loop)}{b / a - 1:+.0%}", transform=ax.get_yaxis_transform(),
                 ha="right", va="center", fontsize=13, color=ONE_VCPU, weight="bold")  # fmt: skip
     ax.set_yticks(range(len(pairs)), [p[0] for p in pairs], fontsize=12, color=INK)
     ax.set_ylim(len(pairs) - 0.5, -0.5)
-    ax.set_xlim(4600, 13200)
-    ticks = range(5000, 12001, 1000)
+    ax.set_xlim(4600, 15400)
+    ticks = range(5000, 13001, 1000)
     ax.set_xticks(list(ticks), [f"{x:,}" for x in ticks], fontsize=10, color=MUTED)
     ax.grid(axis="x", linestyle=":", alpha=0.4)
     ax.tick_params(length=0)
@@ -533,7 +542,9 @@ def render_scaling(out_path: Path) -> None:
         "markeredgecolor": "white",
         "markeredgewidth": 1.5,
     }
-    for ax, name in zip(axes.flat, SCALING_ORDER, strict=True):
+    for ax in axes.flat[len(SCALING_ORDER) :]:
+        ax.set_visible(False)
+    for ax, name in zip(axes.flat, SCALING_ORDER, strict=False):
         _, one, two, *_ = by_name[name]
         assert two is not None
         p = parallel_fraction(two / one)
