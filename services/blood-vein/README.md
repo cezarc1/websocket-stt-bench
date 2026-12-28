@@ -19,11 +19,11 @@ For the local Linux container use `docker compose --profile single up --build bl
 
 ## How it works
 
-One [poll loop](main.blood) handles the WebSockets and a pool of cleartext HTTP/2 connections to the simulator, 32 unless `INFERENCE_HTTP_CLIENTS` says otherwise. Vein handles the upgrade and every WebSocket frame that isn't plain audio. Whole audio frames are decoded in place with Blood's HTTP package, because Vein moves its whole buffer after each frame and that gets slower as a backlog grows. Blood's HTTP package handles HTTP/2. The [session](session.blood) swaps out its audio buffer on a nonempty tick. While inference is pending it skips ticks and keeps appending to a fresh buffer, up to 500 frames.
+A [poll loop](main.blood) handles the WebSockets and a pool of cleartext HTTP/2 connections to the simulator, 32 unless `INFERENCE_HTTP_CLIENTS` says otherwise. Vein handles the upgrade and every WebSocket frame that isn't plain audio. Whole audio frames are decoded in place with Blood's HTTP package, because Vein moves its whole buffer after each frame and that gets slower as a backlog grows. Blood's HTTP package handles HTTP/2. The [session](session.blood) swaps out its audio buffer on a nonempty tick. While inference is pending it skips ticks and keeps appending to a fresh buffer, up to 500 frames.
 
 Each upstream connection carries at most 100 requests. If all of them are full, a flush waits for a free stream and reports the wait as lateness. The next tick starts with the first client that went without, so the wait is shared. Losing a connection affects only the requests on it, and it's redialed after a second. The simulator's IPv4 address is resolved once at startup.
 
-Clients live in a `SlotMap` and are changed in place. Its keys are generational and double as poll tokens, so a late reply can't go to a client that reused a slot. Deadlines are still scanned every 10 ms. The two Compose profiles run the same single loop.
+Clients live in a `SlotMap` and are changed in place. Its keys are generational and double as poll tokens, so a late reply can't go to a client that reused a slot. Deadlines are still scanned every 10 ms. `WORKER_THREADS` starts that many copies of the whole loop, one per thread, each with its own listener, clients and model connections (default 1). The kernel splits new clients between them with `SO_REUSEPORT`.
 
 ## Agent Build Log
 

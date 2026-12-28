@@ -56,7 +56,7 @@ test "validate the model envelope and preserve its values" {
 test "a model connection takes a full session on every stream it offers" {
     let url = http.parse_url("http://127.0.0.1:9000/infer") ?? { assert false; return }
     let cfg = Config {
-        port: 9400, passes: 4, delay: 75, interval: 1000, jitter: 0, clients: 1, url,
+        port: 9400, passes: 4, delay: 75, interval: 1000, jitter: 0, clients: 1, loops: 1, url,
         address: std.sys.SocketAddr.unspecified(9000),
     }
     let m = new_model(1)

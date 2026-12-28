@@ -152,20 +152,32 @@ fn Server.lose(mut s: Server, i: u64, now: u64, mut replies: Vec<Reply>) needs {
     s.pool[i].shutdown(mut s.poll, now, mut replies)
 }
 
+// One thread's whole server. With several, the kernel spreads new clients over
+// their listeners, and no two threads share any state.
+fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let options = std.sys.ListenOptions { reuse_port: cfg.loops > 1 }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(cfg.port), options)?
+    let .Some(listener) = register(mut poll, move fd, LISTENER) else { return }
+    let pool: Vec<Model> = []
+    for i in 0..cfg.clients { pool.push(new_model(i + 1)) }
+    let server = Server { poll, listener, pool, cfg: cfg.clone() }
+    server.run()?
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let .Some(cfg) = load_config() else {
             std.sys.Stdio.eprintln("Invalid gateway settings or unresolvable INFERENCE_URL")
             return 2
         }
-        let poll = std.sys.Poll.open()?
-        let fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(cfg.port), std.sys.ListenOptions {})?
-        let .Some(listener) = register(mut poll, move fd, LISTENER) else { return 1 }
-        std.sys.Stdio.eprintln("Blood gateway listening on ${cfg.port}")
-        let pool: Vec<Model> = []
-        for i in 0..cfg.clients { pool.push(new_model(i + 1)) }
-        let server = Server { poll, listener, pool, cfg }
-        server.run()?
-        0
+        std.sys.Stdio.eprintln("Blood gateway listening on ${cfg.port} with ${cfg.loops} loops")
+        if cfg.loops == 1 { serve(cfg)? }
+        provide { std.tasks.PoolTasks } {
+            // The first loop to fail stops the others.
+            let _ = std.tasks.all_n(cfg.loops, cfg.loops, |_| try serve(cfg))?
+        }
+        1
     }
 }

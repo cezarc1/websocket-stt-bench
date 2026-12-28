@@ -1764,3 +1764,20 @@ Ran: `blood-cursor` (`eae380d`, sha256:24fc3fc3), campaign `blood-1vcpu-cursor`,
 - Fix: unmask audio straight into the session's buffer. Healthy load: no difference (26.4–28.0% CPU across four runs). After a 1 s pause at the limit, 3,000 clients: 62,314 replies against 48,063 at 0.28 CPUs, 59,132 against 48,538 at 0.24. One run each.
 
 Next, queued: `blood-direct`. Prediction: confirmed 12,800–13,800 (60%), still ended by a failed recovery (70%).
+
+### 2026-12-28 06:40 — Blood: two corrections, and one event loop per CPU
+
+Corrections to the 06:50 entry above, which was also written at about 06:25, not 06:50:
+
+- The gateway pod's memory limit is 4 GiB, not 1 GB. The OOM kills therefore needed several seconds of backlog, not one or two. How much each stage held wasn't recorded.
+- 12,800 is above the 12,500 sessions or so where METHODOLOGY.md says the load generator ends the measurement, and both failures began with a loadgen hiccup. Read it as "at least about 12,800 on this harness", not as Blood's own limit.
+
+`blood-direct` was never measured. It was replaced in the queue by the build below.
+
+- `WORKER_THREADS` now starts that many complete copies of the loop, each with its own `SO_REUSEPORT` listener, clients and model connections. Nothing is shared between threads. The 2 vCPU shape sets 2.
+- One loop costs the same as before (26.1% against 26.6% CPU at 1,000 clients). At 1,000 clients two loops use more CPU (38.4%), because each wakes separately and batches less.
+- At the CPU limit, local: one loop with 2,500 clients on 0.28 CPUs answered at newest p50 183 ms. Two loops with 5,000 clients on 0.56 CPUs, 213 ms.
+- Conformance passes with one loop and with two on Linux.
+- The original version wasn't measured at 2 vCPU. It ran one thread at 0.29 cores and stopped on its stream limit, so a second CPU had nothing to do.
+
+Next, queued: `blood-loops` at 1 vCPU, then 2 vCPU. Prediction: 1 vCPU confirmed 12,800–13,800 (60%). 2 vCPU ends on the harness, not on Blood (85%), with Blood under 1.6 cores there (65%).

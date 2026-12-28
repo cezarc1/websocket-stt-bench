@@ -7,6 +7,7 @@ struct Config {
     interval: u64,
     jitter: u64,
     clients: u64,
+    loops: u64,
     url: http.Url,
     address: std.sys.SocketAddr,
 }
@@ -18,6 +19,8 @@ fn load_config() -> Option<Config> needs { std.sys.Env, std.sys.Dns } {
     let interval = std.num.parse_u64(std.sys.Env.var("FLUSH_INTERVAL_MS") ?? "1000") ?? return .None
     let jitter = std.num.parse_u64(std.sys.Env.var("FLUSH_PHASE_JITTER_MS") ?? "0") ?? return .None
     let clients = std.num.parse_u64(std.sys.Env.var("INFERENCE_HTTP_CLIENTS") ?? "32") ?? return .None
+    let loops = std.num.parse_u64(std.sys.Env.var("WORKER_THREADS") ?? "1") ?? return .None
+    if loops == 0 || loops > 64 { return .None }
     if clients == 0 || clients > 1024 { return .None }
     if port == 0 || passes == 0 || interval == 0 || interval > 10000 || jitter > interval { return .None }
     let base = std.sys.Env.var("INFERENCE_URL") ?? "http://127.0.0.1:9000"
@@ -28,7 +31,7 @@ fn load_config() -> Option<Config> needs { std.sys.Env, std.sys.Dns } {
     for addr in addrs {
         if (try std.sys.Ipv4Addr.parse(addr)) is .Ok(ip) {
             return .Some(Config {
-                port, passes, delay, interval, jitter, clients,
+                port, passes, delay, interval, jitter, clients, loops,
                 address: std.sys.SocketAddr.v4(ip, url.port), url,
             })
         }

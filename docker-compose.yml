@@ -431,7 +431,9 @@ services:
     profiles: ["multi"]
     build: *blood-build
     depends_on: *needs-inference
-    environment: *blood-env
+    environment:
+      <<: *blood-env
+      WORKER_THREADS: "4"
     ports:
       - "9401:9400"
 
