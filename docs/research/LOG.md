@@ -1703,3 +1703,19 @@ Owner asked for a repo a human can read, with the detail kept for agents. Nothin
 - Corrected: "how the server is written matters more than the language". Within a language the event loop is worth about 1.5×, but within async tasks the languages spread 4.4× (Python 1,700, Rust 7,400). Finding 1 reworded.
 - Corrected: "fixing the load generator raised every number by 8–102%". That step also upgraded k3s (open surprise 2), so the README now cites the clean case instead: Bun, same image, 3,900 by name and 5,900 by address.
 - Corrected: "a second vCPU never gave 2×" is limited to the seven servers with a measured edge at both sizes; Rust/mio and C++ are lower bounds at 2 vCPU.
+
+### 2026-12-27 23:18 — Rust/mio: are the three payload copies worth removing? Profile read, predictions (owner asked 23:09)
+
+**Question.** `services/rust-sync` copies every payload three times (frame to batch, batch to the inference thread, batch to the HTTP request), 960 MB/s at 10,000 sessions. Does removing copies raise the edge, and if so which removal does it?
+
+**What the existing profile says** (`profile-c`, 11,000 sessions, image `review-fixes`; libc addresses resolved against the image's own libc 2.36-9+deb12u13):
+
+- 72% of samples are in system calls: `recvfrom` 52%, `epoll_wait` 10%, `sendto` 8%.
+- The two whole-batch copies are the only `memcpy`s long enough to use `rep movsb`: **2.8%**. They also make glibc grow and trim the heap (834 `brk`/s, 26,000 page faults/s), which is a cost of the allocation, not of the copy.
+- `Conn::on_readable` (unmask, first copy, bookkeeping) 8.3%, `bytes` reference counting 1.4%.
+- **6.7% is one `lock cmpxchg` in glibc's `recv`** (`__pthread_enable_asynccancel`): `recv` is a thread cancellation point, and with a second thread running every call pays for it. Not on the copy list.
+- `_copy_from_iter`, the only cost `MSG_ZEROCOPY` could remove from a send, is 0.4%.
+
+**Variants**, each on top of the one before, same builder and base image: `base` (unchanged source), `owned` (batch buffer changes hands and carries the HTTP head in free space in front; no batch copy, no allocation per flush), `direct` (all connections read into one shared buffer; audio frames are unmasked there and appended to the batch, everything else goes to `tungstenite`), `raw` (`recvfrom` without the cancellation point).
+
+**Predictions, before any variant ran.** `owned` 11,600–11,900. `direct` 12,200–12,800. `raw` a further 3–6%, which is at or past the load generator's clean limit (about 12,500). `writev` against head-in-front: no difference that a capacity test can see; decided by a small benchmark of the send path alone. I am wrong in an interesting way if `owned` alone gains more than 6% (then copying was the bottleneck after all) or if `direct` gains nothing.
