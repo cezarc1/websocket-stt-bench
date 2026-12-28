@@ -75,7 +75,8 @@ Always prefer the focused per-language gate while iterating, then `just check` b
 - `just rust-tools` — install pinned `cargo-nextest` and `cargo-deny`. Required before first `rust-check`.
 - `just py-lock` — regenerate `services/python-fastapi/uv.lock` with the pinned uv inside the 3.15.2t image (`toolchain` stage).
 - `just compose-build` / `just compose-single` / `just compose-multi` — build images, run the `single` (1 CPU / 1 GB) or `multi` (4 CPU / 1 GB) profile.
-- `just conformance` — build images, start the single-profile services, and run black-box protocol conformance from the loadgen image.
+- `just conformance <server> [<server> ...]` — build and start only the named servers and run black-box protocol conformance from the loadgen image. With no name it lists the servers.
+- `just conformance-all` — the same for every server. Slow (a cold build compiles OxCaml, 20-30 min); only needed after changing something every server shares.
 - `just bench-ladder SERVICE ws://HOST:PORT/ws/stt` — runs the 50→2000 session ladder (15 s warmup, 90 s measure, 3 repeats), writes paired `*.summary.json` and `*.samples.csv` files.
 - `just analyze-results results/initial results/initial/analysis` — analyzes paired raw sample CSV and summary JSON files into CSV, Markdown, and PNG outputs.
 
@@ -96,8 +97,8 @@ Host ports for the `single` profile: `rust-axum` 3001, `rust-sync` 10001, `cpp23
 Use this sequence when asked to run benchmarks or validate load-test behavior:
 
 1. Run `just check` unless the user explicitly asks for a quick run only.
-2. Run `just compose-build` so every profiled image is built from the current checkout.
-3. Run `just conformance` before collecting benchmark numbers.
+2. Run `docker compose --profile single --profile multi --profile loadgen build inference-server loadgen <gateway>-<profile>` so the images you will measure are built from the current checkout.
+3. Run `just conformance <gateway>` for each server you will measure, before collecting benchmark numbers.
 4. Start exactly one profile with `docker compose --profile single up -d --no-build ...` or `docker compose --profile multi up -d --no-build ...`.
 5. Run loadgen inside the Compose network with service DNS names, not host ports. Example: `ws://rust-axum-single:3000/ws/stt`.
 6. Write every summary through `tee` and every raw sample CSV through `--samples-out` into `results/initial/` or another named subdirectory.

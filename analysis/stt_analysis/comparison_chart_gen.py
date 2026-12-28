@@ -8,12 +8,13 @@ back to the repo ``docs/`` (the default out path is relative to the cwd):
     cd analysis && ../.tools/bin/uv run python -m \
         stt_analysis.comparison_chart_gen --out ../docs/loc-vs-capacity.png \
         --vcpu-out ../docs/capacity-by-vcpu.png \
+        --runtime-out ../docs/capacity-by-runtime.png \
         --concurrency-out ../docs/async-vs-event-loop.png \
         --moves-out ../docs/what-moved-the-numbers.png \
         --scaling-out ../docs/scaling-to-4-vcpu.png
 
-The runtime data is hardcoded below — update the version labels and ``RUNTIMES`` when
-benchmark numbers shift or new runtimes are added, then re-run.
+Update the version labels and ``RUNTIMES`` when benchmark numbers shift. Add new
+servers to both the session and runtime groups below, then re-run.
 """
 
 import argparse
@@ -116,10 +117,10 @@ SCATTER_LABELS: dict[str, str] = {
 
 RUN_LABEL = "measured 2026-12-17 to 19 on one i9-13900F"
 ONE_VCPU, TWO_VCPU = "#2a78d6", "#eb6834"  # validated categorical slots 1-2
-REST = "#a3a8ae"  # everything the ranked chart is not emphasising
 
 DEFAULT_OUT = Path("docs/loc-vs-capacity.png")
 DEFAULT_VCPU_OUT = Path("docs/capacity-by-vcpu.png")
+DEFAULT_RUNTIME_OUT = Path("docs/capacity-by-runtime.png")
 DEFAULT_CONCURRENCY_OUT = Path("docs/async-vs-event-loop.png")
 DEFAULT_SCALING_OUT = Path("docs/scaling-to-4-vcpu.png")
 DEFAULT_MOVES_OUT = Path("docs/what-moved-the-numbers.png")
@@ -163,33 +164,49 @@ SCALING_ORDER = [
     RUST_MIO,
 ]
 INK, MUTED = "#191919", "#666666"
+CAPACITY_LABEL = "Concurrent connections within the SLO    ·    More is better →"
 # Session-count label offsets in points, by vCPU: clear of the line and the curve.
 LABEL_OFFSET = {1: (6, -13), 2: (0, -15), 4: (0, 9)}
 
 
-# How each gateway's own code is written.
-# "epoll": callbacks on an epoll event loop (uWebSockets' loop for C++, an
-# agent-written one for Rust / mio and OCaml). Every other gateway also ends
-# up on epoll on Linux, but behind its runtime's scheduler.
-STYLE = {
-    CPP_UWS: "epoll",
-    RUST_MIO: "epoll",
-    RUST_TOKIO: "async",
-    OXCAML: "epoll",
-    OCAML: "epoll",  # the OxCaml epoll source, built with stock OCaml
-    TYPESCRIPT_BUN: "event loop",
-    JAVA_HELIDON: "virtual threads",
-    GO_HTTP: "goroutines",
-    OXCAML_ASYNC: "async",
-    OCAML_ASYNC: "async",
-    PYTHON_FT: "async",
-    PYTHON_GIL: "async",
-    ELIXIR_PHOENIX: "actors",  # one BEAM process per connection
-    SCALA_PEKKO: "actors",
-}
-# Gateway code runs as callbacks on one event loop, with no scheduler of
-# tasks, goroutines or actors in between.
-EVENT_LOOP = {name for name, style in STYLE.items() if style in ("epoll", "event loop")}
+# Group by how the gateway coordinates a session. Several models use epoll
+# underneath. Helidon receives callbacks but runs its flush and write loops
+# on virtual threads. Both Python builds use the same asyncio tasks.
+CUSTOM_LOOPS = {RUST_MIO, OCAML, OXCAML}
+CALLBACKS = {CPP_UWS, TYPESCRIPT_BUN}
+ASYNC_TASKS = {RUST_TOKIO, OCAML_ASYNC, OXCAML_ASYNC, PYTHON_FT, PYTHON_GIL}
+LIGHTWEIGHT_THREADS = {GO_HTTP, JAVA_HELIDON}
+ACTORS = {SCALA_PEKKO, ELIXIR_PHOENIX}
+EVENT_LOOP = CUSTOM_LOOPS | CALLBACKS
+
+# Keep each bar color paired with a contrasting count color.
+BLUE = ("#2467B2", "white")
+TEAL = ("#007D70", "white")
+LILAC = ("#BCA7E7", INK)
+GOLD = ("#F2B444", INK)
+ROSE = ("#B43960", "white")
+
+SESSION_MODELS = [
+    ("Agent-written event loop", CUSTOM_LOOPS, BLUE),
+    ("Event loop callbacks", CALLBACKS, TEAL),
+    ("Async tasks", ASYNC_TASKS, LILAC),
+    ("Goroutines / virtual threads", LIGHTWEIGHT_THREADS, GOLD),
+    ("Actors", ACTORS, ROSE),
+]
+
+# Classify the gateway's session code in the benchmark builds. The JVM,
+# Bun's JavaScriptCore and the BEAM all have JITs. CPython uses reference
+# counting and a cycle collector, even when the I/O server is native code.
+AOT_NO_GC = {CPP_UWS, RUST_MIO, RUST_TOKIO}
+AOT_GC = {GO_HTTP, OXCAML, OCAML, OXCAML_ASYNC, OCAML_ASYNC}
+JIT_GC = {TYPESCRIPT_BUN, JAVA_HELIDON, SCALA_PEKKO, ELIXIR_PHOENIX}
+INTERPRETED_GC = {PYTHON_FT, PYTHON_GIL}
+RUNTIME_MODELS = [
+    ("Compiled ahead of time, no GC", AOT_NO_GC, BLUE),
+    ("Compiled ahead of time + GC", AOT_GC, TEAL),
+    ("JIT runtime + GC", JIT_GC, LILAC),
+    ("Interpreted + GC", INTERPRETED_GC, GOLD),
+]
 
 
 def render(out_path: Path) -> None:
@@ -241,7 +258,7 @@ def render(out_path: Path) -> None:
 
     ax.set_title("Lines of code vs. concurrent streams on 1 vCPU", loc="left",
                  fontsize=14, weight="bold", color=INK, pad=16)  # fmt: skip
-    ax.set_xlabel("Concurrent streams", color=MUTED)
+    ax.set_xlabel(CAPACITY_LABEL, color=INK, fontweight="bold")
     ax.set_ylabel("Lines of code", color=MUTED)
     ax.set_xlim(0, 12200)
     ax.set_ylim(400, 2050)
@@ -292,14 +309,25 @@ def render(out_path: Path) -> None:
     print(f"wrote {out_path}")
 
 
-def render_vcpu(out_path: Path) -> None:
-    """Ranked bars at 1 vCPU, event loops highlighted, with a dot at the 2-vCPU number."""
+def render_vcpu(out_path: Path, *, by_runtime: bool = False) -> None:
+    """Keep the two capacity charts aligned and change only the color key and its explanation."""
+    if by_runtime:
+        groups = RUNTIME_MODELS
+        title = "Concurrent WebSocket connections by compilation and garbage collection"
+        note = "JIT = just-in-time compilation.   GC = garbage collection."
+    else:
+        groups = SESSION_MODELS
+        title = "Concurrent WebSocket connections sustained on 1 and 2 vCPUs"
+        note = "Colors show how each server handles a session."
+
     rows = sorted(RUNTIMES, key=lambda r: -r[1])
-    fig, ax = plt.subplots(figsize=(11, 6.6), dpi=150)
+    colors = {name: pair for _, servers, pair in groups for name in servers}
+    fig, ax = plt.subplots(figsize=(11, 7.1), dpi=150)
     for i, (name, one, two, *_) in enumerate(rows):
-        ax.barh(i, one, 0.68, color=ONE_VCPU if name in EVENT_LOOP else REST, zorder=2)
+        bar_color, text_color = colors[name]
+        ax.barh(i, one, 0.68, color=bar_color, zorder=2)
         ax.text(one - 110, i, f"{one:,}", ha="right", va="center", fontsize=9.5, zorder=4,
-                color="white" if name in EVENT_LOOP else INK, fontweight="bold")  # fmt: skip
+                color=text_color, fontweight="bold")  # fmt: skip
         if two is None:
             continue
         ax.plot([one, two], [i, i], color=INK, linewidth=1, zorder=3)
@@ -307,33 +335,41 @@ def render_vcpu(out_path: Path) -> None:
                 markeredgewidth=1.5, zorder=4)  # fmt: skip
         bound = "\u2265 " if name in LOWER_BOUND_2VCPU else ""
         ax.text(two + 170, i, f"{bound}{two:,}", ha="left", va="center", fontsize=9, color=INK)
-    names = [name + ("\u2020" if name in TUNED else "") for name, *_ in rows]
+    names = []
+    for name, *_ in rows:
+        label = f"{name} / custom epoll loop" if name in (OCAML, OXCAML) else name
+        names.append(label + ("\u2020" if name in TUNED else ""))
     ax.set_yticks(range(len(rows)), names, fontsize=10, color=INK)
     ax.set_ylim(len(rows) - 0.4, -0.6)
     ax.set_xlim(0, 13900)
     ticks = range(0, 12001, 2000)
     ax.set_xticks(list(ticks), [f"{x:,}" for x in ticks], fontsize=9, color=MUTED)
-    ax.set_xlabel("Total audio streams before replies are late or missing", color=MUTED)
+    ax.set_xlabel(CAPACITY_LABEL, color=INK, fontweight="bold")
     ax.grid(True, axis="x", linestyle=":", alpha=0.35, zorder=0)
     ax.set_axisbelow(True)
     ax.tick_params(length=0)
     ax.spines[["top", "right", "bottom", "left"]].set_visible(False)
-    ax.set_title("Concurrent WebSocket connections sustained on 1 and 2 vCPUs",
-                 loc="left", fontsize=13.5, fontweight="bold", color=INK, pad=12)  # fmt: skip
-    handles = [
-        Patch(color=ONE_VCPU, label="1 vCPU, callbacks on an event loop"),
-        Patch(color=REST, label="1 vCPU, tasks, threads or actors"),
+    fig.text(0.015, 0.98, title, va="top", fontsize=13.5, fontweight="bold", color=INK)
+    cpu_key = [
+        Patch(facecolor=MUTED, label="1 vCPU"),
         Line2D([], [], linewidth=0, marker="o", markersize=7, markerfacecolor="white",
-               markeredgecolor=INK, markeredgewidth=1.5, label="2 vCPU"),
+               markeredgecolor=INK, markeredgewidth=1.5, label="2 vCPUs"),
     ]  # fmt: skip
-    ax.legend(handles=handles, frameon=False, loc="lower right", fontsize=9.5)
+    fig.legend(handles=cpu_key, loc="upper right", bbox_to_anchor=(0.985, 0.975), ncols=2,
+               handlelength=1.4, handletextpad=0.4, borderaxespad=0, borderpad=0,
+               frameon=False, fontsize=10)  # fmt: skip
+    models = [Patch(facecolor=bar, label=label) for label, _, (bar, _) in groups]
+    fig.legend(handles=models, loc="upper left", bbox_to_anchor=(0.015, 0.92, 0.97, 0),
+               mode="expand", ncols=len(models), handlelength=1.4, handletextpad=0.4,
+               borderaxespad=0, borderpad=0, frameon=False, fontsize=10)  # fmt: skip
     fig.text(
-        0.01, 0.01,
+        0.015, 0.01,
+        f"{note}   "
         "\u2020 Tuned deployment setting.   \u2265 Load generator reached its limit.   "
         "No dot means no 2-vCPU measurement.",
         ha="left", va="bottom", fontsize=8.5, color=MUTED,
     )  # fmt: skip
-    plt.tight_layout(rect=(0, 0.03, 1, 1))
+    fig.tight_layout(rect=(0, 0.03, 1, 0.89))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     plt.savefig(out_path, dpi=150)
     plt.close(fig)
@@ -581,32 +617,28 @@ def render_scaling(out_path: Path) -> None:
 
 
 # Three ways of splitting the gateways, each a list of (lane label, members).
-# GC includes Python (reference counts plus a cycle collector) and the BEAM
-# (one small heap and collector per process).
-_NO_GC = {CPP_UWS, RUST_MIO, RUST_TOKIO}
-_AOT = _NO_GC | {GO_HTTP, OXCAML, OCAML, OXCAML_ASYNC, OCAML_ASYNC}
-_INTERPRETED = {PYTHON_FT, PYTHON_GIL}
-_ACTORS = {name for name, style in STYLE.items() if style == "actors"}
-_ALL = {r[0] for r in RUNTIMES}
 PATTERNS: list[tuple[str, list[tuple[str, set[str]]]]] = [
     (
         "Memory management",
-        [("No garbage collector", _NO_GC), ("Garbage collected", _ALL - _NO_GC)],
+        [
+            ("No garbage collector", AOT_NO_GC),
+            ("Garbage collected", AOT_GC | JIT_GC | INTERPRETED_GC),
+        ],
     ),
     (
         "How the code runs",
         [
-            ("Compiled ahead of time", _AOT),
-            ("VM with a JIT compiler", _ALL - _AOT - _INTERPRETED),
-            ("Bytecode interpreter", _INTERPRETED),
+            ("Compiled ahead of time", AOT_NO_GC | AOT_GC),
+            ("VM with a JIT compiler", JIT_GC),
+            ("Bytecode interpreter", INTERPRETED_GC),
         ],
     ),
     (
         "How the server is written",
         [
             ("Callbacks on an event loop", EVENT_LOOP),
-            ("Tasks, goroutines or\nvirtual threads", _ALL - EVENT_LOOP - _ACTORS),
-            ("Actors", _ACTORS),
+            ("Tasks, goroutines or\nvirtual threads", ASYNC_TASKS | LIGHTWEIGHT_THREADS),
+            ("Actors", ACTORS),
         ],
     ),
 ]
@@ -717,6 +749,12 @@ def main() -> None:
         help=f"Output PNG path for the 1-vs-2-vCPU chart (default: {DEFAULT_VCPU_OUT})",
     )
     parser.add_argument(
+        "--runtime-out",
+        type=Path,
+        default=DEFAULT_RUNTIME_OUT,
+        help=f"Output PNG path for capacity by compilation and GC (default: {DEFAULT_RUNTIME_OUT})",
+    )
+    parser.add_argument(
         "--concurrency-out",
         type=Path,
         default=DEFAULT_CONCURRENCY_OUT,
@@ -749,9 +787,10 @@ def main() -> None:
     by_name = {r[0]: r for r in RUNTIMES}
     missing = [n for n in SCALING_ORDER if by_name[n][2] is None]
     if missing:
-        print(f"skipped the two vCPU charts: no 2-vCPU number yet for {', '.join(missing)}")
+        print(f"skipped capacity and scaling charts: missing 2-vCPU data for {', '.join(missing)}")
         return
     render_vcpu(args.vcpu_out)
+    render_vcpu(args.runtime_out, by_runtime=True)
     if not FOUR_VCPU_IS_CURRENT:
         print("skipped the 1-2-4-vCPU chart: its 4-vCPU data predates these images")
         return

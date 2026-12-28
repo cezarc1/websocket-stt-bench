@@ -4,11 +4,11 @@
 
 I used Claude, Codex and Gemini to write the same Speech to Text WebSocket server in various languages and runtimes.
 
-I did read the code (mostly), but I tried to stay out of the way and let the agents run amok.
+I did read the code (mostly), but I tried to stay out of the way and let the agents run amok.  It comes out of the intuition that even if I read every line of code, would I know what to change? Perhaps letting these agents run amok can teach us something? I personally don't expect perfect code and this is not the goal of this exercise.
 
 ## How it works
 
-We swap out the **WebSocket server** in the middle for each implementation below.
+We swap out the **WebSocket server** in the middle for each implementation below. After each run, [`stt-eval`](loadgen/rust/src/bin/stt-eval.rs) checks for lost audio, incorrect transcripts and [SLO violations](docs/METHODOLOGY.md#the-slo-what-passing-means).
 
 ```mermaid
 flowchart LR
@@ -20,15 +20,21 @@ flowchart LR
     style server fill:#dbeafe,stroke:#2563eb,stroke-width:3px,color:#0f172a
 ```
 
-How many clients can we serve before replies [come back late or go missing](docs/METHODOLOGY.md#the-slo-what-passing-means)?
+How many concurrent clients can we serve before we violate our SLO?
 
-![Bars show concurrent streams on 1 vCPU and dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled 11,400 streams on 1 vCPU, OCaml 5.4.1 handled 9,700, OxCaml 5.2.0+ox handled 9,600 and C++23 handled 8,700.](docs/capacity-by-vcpu.png)
+![Bars show concurrent streams on 1 vCPU, colored by how each server handles a session. Dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled 11,400 streams on 1 vCPU. OCaml 5.4.1 and OxCaml 5.2.0+ox shared a custom epoll loop and handled 9,700 and 9,600 streams respectively. C++23 with uWebSockets handled 8,700.](docs/capacity-by-vcpu.png)
 
-## How I'd read this chart
+![Same measurements. Rust and C++ compile ahead of time without a garbage collector. OCaml, OxCaml and Go compile ahead of time with one. Bun, Java, Scala and Elixir run on VMs with a JIT and garbage collection. Both Python builds use an interpreter and garbage collection.](docs/capacity-by-runtime.png)
 
-This is what I got out of the agents in December 2026. How much of that is the language and how much is the agents' ability to use it? I can't tease the two apart.
+![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and 11,400 in 948 lines with mio.](docs/loc-vs-capacity.png)
 
-I'm suspicious of that C++ number. A good C++ engineer could probably squeeze more perf out of it. But even if I read every line of code, *would I know what to change?*
+We compiled the top six ahead of time. **Half of them have a garbage collector.** And there's TypeScript?!, neck and neck with OCaml + Async and Go!
+
+## How I'd read these charts
+
+This is what I got out of the agents in late 2026. How much of that is the language and how much is the agents' ability to use it? Well I will leave it up to the reader to tease that apart ;-).
+
+FYI: I'm suspicious of that C++ number. A good C++ engineer could probably squeeze more perf out of it.*
 
 ## Should we rewrite our OCaml server in Rust?
 
@@ -38,15 +44,12 @@ But what if we stayed in OCaml and had the agent write the event loop too?
 
 ![Agent-written event loops handled 64% more streams in OCaml 5.4.1, 54% more in Rust 1.95.0 and 50% more in OxCaml 5.2.0+ox than the corresponding async implementations.](docs/async-vs-event-loop.png)
 
-**~64% more capacity and we still have a garbage collector!**
-
-Incidentally, the async implementations use `epoll` too. [So where's the time going?](docs/RESULTS.md#the-styles-and-why-the-agent-written-loop-wins)
+**~64% more capacity and we still have a garbage collector!** [So where's the time going?](docs/RESULTS.md#the-styles-and-why-the-agent-written-loop-wins)
 
 ## Rust vs. Python
 
 The agents wrote just **[20 more lines of Rust than Python](docs/RESULTS.md#lines-of-code)** (617 vs 597). On one vCPU, [our tuned Rust + Tokio server](services/rust-axum/BENCHMARK.md) handled **4.35× as many streams** as Python + FastAPI (7,400 vs 1,700).
 
-![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and 11,400 in 948 lines with mio.](docs/loc-vs-capacity.png)
 
 Ok, but which session loop would you rather read, [the Rust one](services/rust-axum/src/session.rs) or [the Python one](services/python-fastapi/app/session.py)?
 
@@ -70,22 +73,22 @@ These are exploratory results from one machine (Intel i9-13900F). I'd treat diff
 
 Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest load that passed twice.
 
-| Server                                                            | Concurrency model          |     1 vCPU |      2 vCPUs | Lines of code |
-|-------------------------------------------------------------------|----------------------------|-----------:|-------------:|--------------:|
-| [Rust 1.95.0 / `mio` (two threads)](services/rust-sync)           | agent-written event loop   | **11,400** |     ≥ 12,400 |           948 |
-| [OCaml 5.4.1](services/ocaml-epoll)                               | agent-written event loop   |      9,700 |            — |           985 |
-| [OxCaml 5.2.0+ox](services/ocaml-oxcaml-epoll)                    | agent-written event loop   |      9,600 |            — |           980 |
-| [C++23 / uWebSockets](services/cpp23-uwebsockets)                 | event loop (the library's) |      8,700 |     ≥ 12,600 |         1,303 |
-| [Rust 1.95.0 / Axum + Tokio](services/rust-axum)                  | async tasks                |     7,400† |      10,800† |           617 |
-| [OxCaml 5.2.0+ox / Async](services/ocaml-oxcaml)                  | async tasks                |     6,400† |            — |         1,930 |
-| [TypeScript 6.0.3 / Bun 1.3.13](services/typescript-bun)          | event loop (the runtime's) |      5,900 | not measured |           932 |
-| [OCaml 5.4.1 / Async](services/ocaml-websocket-async)             | async tasks                |     5,900† |            — |         1,039 |
-| [Go 1.26.10 / `net/http`](services/go-nethttp)                    | goroutines                 |     5,700† |       6,900† |           802 |
-| [Java 25.0.3+9 / Helidon Níma](services/java-helidon-nima)        | virtual threads            |     3,700† |       7,200† |         1,013 |
-| [Scala 3.3.7 / Pekko](services/scala-pekko)                       | actors                     |      2,000 |        2,800 |           846 |
-| [Python 3.15.2t free-threaded / FastAPI](services/python-fastapi) | async tasks                |      1,700 |        3,000 |           597 |
-| [Python 3.15.2 with the GIL / FastAPI](services/python-fastapi)   | async tasks                |      1,700 |        3,000 |           597 |
-| [Elixir 1.19.5 / Phoenix](services/elixir-phoenix)                | actors                     |      1,700 |        2,900 |           801 |
+| Server                                                             | Concurrency model          |     1 vCPU |      2 vCPUs | Lines of code |
+|--------------------------------------------------------------------|----------------------------|-----------:|-------------:|--------------:|
+| [Rust 1.95.0 / `mio` (two threads)](services/rust-sync)            | agent-written event loop   | **11,400** |     ≥ 12,400 |           948 |
+| [OCaml 5.4.1 / custom epoll loop](services/ocaml-epoll)            | agent-written event loop   |      9,700 |            — |           985 |
+| [OxCaml 5.2.0+ox / custom epoll loop](services/ocaml-oxcaml-epoll) | agent-written event loop   |      9,600 |            — |           980 |
+| [C++23 / uWebSockets](services/cpp23-uwebsockets)                  | event loop callbacks       |      8,700 |     ≥ 12,600 |         1,303 |
+| [Rust 1.95.0 / Axum + Tokio](services/rust-axum)                   | async tasks                |     7,400† |      10,800† |           617 |
+| [OxCaml 5.2.0+ox / Async](services/ocaml-oxcaml)                   | async tasks                |     6,400† |            — |         1,930 |
+| [TypeScript 6.0.3 / Bun 1.3.13](services/typescript-bun)           | event loop callbacks       |      5,900 | not measured |           932 |
+| [OCaml 5.4.1 / Async](services/ocaml-websocket-async)              | async tasks                |     5,900† |            — |         1,039 |
+| [Go 1.26.10 / `net/http`](services/go-nethttp)                     | goroutines                 |     5,700† |       6,900† |           802 |
+| [Java 25.0.3+9 / Helidon Níma](services/java-helidon-nima)         | virtual threads            |     3,700† |       7,200† |         1,013 |
+| [Scala 3.3.7 / Pekko](services/scala-pekko)                        | actors                     |      2,000 |        2,800 |           846 |
+| [Python 3.15.2t free-threaded / FastAPI](services/python-fastapi)  | async tasks                |      1,700 |        3,000 |           597 |
+| [Python 3.15.2 with the GIL / FastAPI](services/python-fastapi)    | async tasks                |      1,700 |        3,000 |           597 |
+| [Elixir 1.19.5 / Phoenix](services/elixir-phoenix)                 | actors                     |      1,700 |        2,900 |           801 |
 
 - **≥** The server passed once at this load before the load generator hit its limit.
 - **—** The event loop or scheduler runs on a single thread.
@@ -111,7 +114,7 @@ Here's a local smoke test with 50 clients. The [benchmarks above ran on Kubernet
 
 ```sh
 just check        # checks the toolchains and runs the test suites
-just conformance  # builds the images, tests the servers and shuts them down
+just conformance rust-axum  # builds that server, tests it and shuts it down
 docker compose --profile single up -d --wait rust-axum-single
 docker compose --profile loadgen run --rm loadgen \
   --url ws://rust-axum-single:3000/ws/stt --sessions 50 --warmup-secs 5 --measure-secs 15
