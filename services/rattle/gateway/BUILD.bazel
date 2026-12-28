@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# No theorem covers this executable. Only //core:stt_core is proved.
+rattle_binary(
+    name = "gateway",
+    o3 = True,
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//protocol:stt_protocol",
+        "@rattle//library/std",
+        "@rattle_async//kit:async_kit",
+        "@rattle_async//runtime:rattle_async",
+        "@rattle_h2//server:rattle_h2",
+    ],
+)

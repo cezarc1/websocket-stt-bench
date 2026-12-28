@@ -1,0 +1,56 @@
+-- What one session's sends can look like, over every sequence of calls.
+--
+-- `Moves` is in the contracts of `Flight`'s methods, so each call of the real code is one of these steps.
+from Rattle.stt_core.types use Flight
+from RattleGenerated.Prelude use List, [], false, true, ℕ, ⊤, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+
+pub data Event : Type 0 where
+  -- A frame arrived and was kept.
+  hears : Event
+  -- A request began, with these frames.
+  starts : (oldest newest : ℕ) → Event
+  -- Nothing changed: a tick that sent nothing, or a frame that was refused.
+  skips : Event
+  -- `finish` was called: the caller says that the pending request is over.
+  ends : Event
+
+abbrev pub Moves : Event → (old new : Flight) → Type 0
+Moves hears old new =
+    (new.pending ≡ old.pending) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard + 1)
+Moves (starts oldest newest) old new =
+    (old.pending ≡ false) × (new.pending ≡ true)
+    × (oldest ≡ old.sent + 1) × (oldest ≤ newest) × (newest ≡ old.heard)
+    × (new.sent ≡ newest) × (new.heard ≡ old.heard)
+Moves skips old new =
+    (new.pending ≡ old.pending) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard)
+Moves ends old new =
+    (new.pending ≡ false) × (new.sent ≡ old.sent) × (new.heard ≡ old.heard)
+
+unfoldable pub History : List Event → (old new : Flight) → Type 0
+History [] old new = new ≡ old
+History (event ∷ later) old new = (next : Flight) × Moves event old next × History later next new
+
+-- No request begins before `finish` is called.
+unfoldable pub WaitsForEnd : List Event → Type 0
+WaitsForEnd [] = ⊤
+WaitsForEnd (hears ∷ later) = WaitsForEnd later
+WaitsForEnd (starts _ _ ∷ _) = ⊥
+WaitsForEnd (skips ∷ later) = WaitsForEnd later
+WaitsForEnd (ends ∷ _) = ⊤
+
+-- Each batch begins right after the last frame that was sent.
+unfoldable pub Follows : (sent : ℕ) → List Event → Type 0
+Follows _ [] = ⊤
+Follows sent (hears ∷ later) = Follows sent later
+Follows sent (starts oldest newest ∷ later) = (oldest ≡ sent + 1) × (oldest ≤ newest) × Follows newest later
+Follows sent (skips ∷ later) = Follows sent later
+Follows sent (ends ∷ later) = Follows sent later
+
+-- Once a request has begun, no other begins until `finish` is called.
+abbrev pub NeverTwo : Type 0
+NeverTwo = (old new : Flight) (oldest newest : ℕ) (later : List Event)
+    → History (starts oldest newest ∷ later) old new → WaitsForEnd later
+
+-- No frame is skipped between batches, and none is sent twice.
+abbrev pub NoGaps : Type 0
+NoGaps = (old new : Flight) (events : List Event) → History events old new → Follows old.sent events

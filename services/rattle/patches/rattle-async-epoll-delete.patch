@@ -1,0 +1,11 @@
+--- a/runtime/src/reactor.rt
++++ b/runtime/src/reactor.rt
+@@ -137,7 +137,7 @@
+     #[partial]
+     #[unconfined]
+     pub(crate) fn deregister<S: AsRawFd>(&self, socket: &S, id: u64) {
+-        let _ = linux::epoll_ctl_del(self.epoll.as_raw_fd().cast_unsigned(), 2, socket.as_raw_fd().cast_unsigned());
++        let _ = linux::epoll_ctl_add(self.epoll.as_raw_fd().cast_unsigned(), 2, socket.as_raw_fd().cast_unsigned(), None);
+         let _source = self.part(id).with(|sources| total_if { ⊤ } panics_only_if { ⊥ } { sources.remove(id / PARTS) });
+     }
+ 

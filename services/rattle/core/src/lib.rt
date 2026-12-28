@@ -1,0 +1,94 @@
+//! Decides when a session sends audio to inference, and which frames. It does no IO.
+//!
+//! `specs/Flights.antt` states what holds for every sequence of calls.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.stt_core.specs.Flights use Moves, ends, hears, skips, starts };
+
+/// 20 seconds of audio. The simulator refuses bodies above 2 MiB, or 3,276 frames.
+pub const MOST_FRAMES: u64 = 1000;
+
+/// The first and last frame of one request. Frames are numbered from 1.
+#[derive(Clone, Copy, Drop)]
+pub struct Batch {
+    pub oldest: u64,
+    pub newest: u64,
+}
+
+#[derive(Drop)]
+pub struct Flight {
+    pending: bool,
+    sent: u64,
+    heard: u64,
+    ghost bounded: { (sent ≤ heard) × (heard ≤ sent + 1000) },
+}
+
+impl Flight {
+    pub fn new() -> Flight
+        ensures { (result.pending ≡ false) × (result.sent ≡ 0) × (result.heard ≡ 0) }
+    {
+        Flight { pending: false, sent: 0, heard: 0 }
+    }
+
+    pub fn is_pending(&self) -> bool
+        ensures { result ≡ self.now.pending }
+    {
+        self.pending
+    }
+
+    /// Whether one more frame fits. A session stops reading while none does.
+    pub fn has_room(&self) -> bool
+        ensures {
+            elim result [
+                | true ↦ (self.now.heard < self.now.sent + 1000) × (self.now.heard + 1 < 2 ^ 64)
+                | false ↦ (self.now.heard ≡ self.now.sent + 1000) ⊎ (self.now.heard + 1 ≡ 2 ^ 64)
+            ]
+        }
+    {
+        self.heard - self.sent < MOST_FRAMES && self.heard < u64::MAX
+    }
+
+    /// Counts a frame, or refuses it if there is no room.
+    pub fn hear(&mut self) -> bool
+        ensures step {
+            elim result [
+                | true ↦ Moves hears self.old self.new
+                | false ↦ Moves skips self.old self.new
+                    × ((self.old.heard ≡ self.old.sent + 1000) ⊎ (self.old.heard + 1 ≡ 2 ^ 64))
+            ]
+        }
+    {
+        if !self.has_room() {
+            return false;
+        }
+        self.heard += 1;
+        true
+    }
+
+    /// A flush is due. This gives a batch to send if there is audio and no request is pending.
+    pub fn tick(&mut self) -> Option<Batch>
+        ensures step {
+            elim result [
+                | Some batch ↦ Moves (starts batch.oldest batch.newest) self.old self.new
+                | None ↦ Moves skips self.old self.new × ((self.old.pending ≡ true) ⊎ (self.old.sent ≡ self.old.heard))
+            ]
+        }
+    {
+        if self.pending || self.sent == self.heard {
+            return None;
+        }
+        let batch = Batch { oldest: self.sent + 1, newest: self.heard };
+        self.pending = true;
+        self.sent = self.heard;
+        Some(batch)
+    }
+
+    /// Call this only when the pending request was answered, failed or was canceled. The proof takes the caller's word.
+    pub fn finish(&mut self)
+        ensures step { Moves ends self.old self.new }
+    {
+        self.pending = false;
+    }
+}

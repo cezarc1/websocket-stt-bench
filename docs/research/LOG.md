@@ -1703,3 +1703,71 @@ Owner asked for a repo a human can read, with the detail kept for agents. Nothin
 - Corrected: "how the server is written matters more than the language". Within a language the event loop is worth about 1.5×, but within async tasks the languages spread 4.4× (Python 1,700, Rust 7,400). Finding 1 reworded.
 - Corrected: "fixing the load generator raised every number by 8–102%". That step also upgraded k3s (open surprise 2), so the README now cites the clean case instead: Bun, same image, 3,900 by name and 5,900 by address.
 - Corrected: "a second vCPU never gave 2×" is limited to the seven servers with a measured edge at both sizes; Rust/mio and C++ are lower bounds at 2 vCPU.
+
+### 2026-12-27 21:25 — A gateway in Rattle, with a proved core: the proof found none of the real bugs (no capacity measurement)
+
+- **Question:** can an agent write this gateway in a language it has never seen, and does formal verification help to get it right? Rattle is Anthropic's Rust-like language with a proof checker, published 2026-12-17.
+- **Expected:** not recorded.
+- **Ran:** one agent (Opus 5.6, no prior knowledge of Rattle) built `services/rattle`, uncommitted on the branch `worktree-rattle-gateway`. Everything was local on an Apple Silicon Mac, with the gateway in `linux/amd64` containers under Rosetta. The proof covers `core`, which decides when to send: 74 of about 988 lines of production code, plus 67 lines of specs and proofs. The rest, libraries included, is built without checking proofs.
+- **Happened:** first conformance pass 39 minutes after the start (19:55 → 20:34), and the core's proof was accepted at 20:37. The human gave two approvals and no debugging help. The checker accepts the core and refuses seven versions broken on purpose.
+
+| Problem | Found by | Could a proof have caught it? |
+|---|---|---|
+| Every Rattle server crashed after a few connections, a fault in Rosetta | conformance tests | No. A proof assumes that the machine works as described |
+| A first message with invalid text closed with 1007, not 1002 | tests over real sockets | Yes, if someone had thought to specify that case |
+| A silently dead inference connection was used again after every timeout | code review by an independent agent | Only with a spec about recovering in the end, which is harder to state and prove |
+| The core's contracts allowed a version that refuses every frame | the same code review | No. This was a hole in the spec itself |
+
+- **Surprise:** the checker's one complaint was a condition that the code already met and the contract didn't state. All the real bugs were outside the proved part, so this doesn't show that proofs miss bugs. It shows that they say nothing about what isn't specified.
+- **What the proof adds:** for every order of events, the core gives out no second batch until it is told that the first request is over, skips or repeats no frame number, and holds at most 1,000 frames. That the surrounding code tells it the truth is tested, not proved.
+- **Reading, for Story C:** proofs cover every input, but only for the properties written down and the world assumed. End-to-end tests cover only the cases that run, but on the real network, libraries and machine. The human's work moves to deciding what "correct" means, and a proof language doesn't do that part.
+- **Doubts:** one build by one agent, so an anecdote. The proof covers about 7% of the code. The compiler, which also checks the proof, is a third party's unsigned build. Nothing ran on real x86-64 hardware. When this was written, the full `just conformance`, the proof build from the pinned Dockerfile and a second review were still running; their results go in a new entry.
+- **Figure idea:** a grid of the problems against what found each (compiler, proof, unit tests, socket tests, conformance, review). It needs the same bookkeeping for the other servers.
+- **Source:** `services/rattle/BENCHMARK.md` (Agent Build Log), `services/rattle/core/`, `services/rattle/tests/mutants.sh`.
+
+### 2026-12-27 21:27 — Rattle from its user's side: the agent's own impressions (opinion, no measurement)
+
+- **Question** (owner's): Rattle is made for agents, so the agent is its user. What is it like to use?
+- **Expected:** not recorded.
+- **Ran:** nothing new. This is the impression of the agent that built the gateway in the entry above, given when asked, in the same session.
+- **What helped:**
+  - The repository has an `AGENTS.md` and skill files for agents. They and the library sources were enough for a first program after 22 minutes.
+  - Errors point to the exact line and often name the fix. A refused proof shows the values that break it.
+  - A build without proofs says so: "this build checks no proof, so no theorem covers it". That makes it harder to overclaim.
+  - An agent can write a weak test without noticing, but it can't argue with a refused theorem.
+- **What didn't:**
+  - Nothing said that the spec was weak. The agent wrote both code and spec, so one blind spot can be in both. Breaking the code on purpose helped, but that script had to be written by hand (`services/rattle/tests/mutants.sh`), and it had missed the version that refuses every frame until the review pointed it out.
+  - Proofs are slow: about 10 minutes cold, against about 2 seconds for the unit tests. So the tests, not the proof, guided the work from step to step.
+  - No official compiler binary, and x86-64 Linux only. The hardest bug came from emulating that on a Mac.
+- **Tests:** the unit tests were quick to write and run, because time and network data are passed in as plain values. The most valuable tool was the conformance suite, which is this repository's, not Rattle's. The agent building the gateway didn't write it, so it didn't share that agent's blind spots.
+- **Verdict:** would use it again for a small core with tricky orderings, not yet for a whole service.
+- **Surprise:** a language made for agents doesn't take the human out. The owner needn't answer questions about Rattle, but only the owner can say what "correct" means, and the conformance suite is where that was already written down.
+- **Doubts:** an agent's account of its own experience is weak evidence, from one session, and Rattle and the agent have the same maker. The times are measured, the rest is judgment.
+- **Next, if this becomes a claim:** give fresh agents the same spec in Rattle and in Rust, and count the defects that reach conformance and review.
+- **Source:** the entry above and `services/rattle/BENCHMARK.md`.
+
+### 2026-12-27 21:53 — Prediction before Rattle's first capacity run, and a changed node
+
+- **Question:** how many streams does the first working Rattle gateway hold, untuned, next to Rust on Tokio, which is the closest in design (one task per connection, HTTP/2 to the simulator)?
+- **Expected** (the agent's, written before any load on real hardware):
+  - 1 vCPU: 4,000 to 7,000, so below Rust + Tokio's 7,400. Held loosely. Against it: it re-arms its timer and polls four sources on every wake-up, its library is ten days old, and arithmetic is checked. For it: small buffers, one copy of each frame, and only 32 connections to the simulator.
+  - Idle memory well below the 260 MiB seen under Rosetta (70%).
+  - Conformance passes on real x86-64 without a change (90%).
+- **The node changed:** the owner removed the GPU from `cezar-4090`, and the vLLM pod that used to run beside the benchmark can't start without it. The removal also renamed the network port, which kept k3s from starting until that name was changed in its settings.
+- **Control, before Rattle:** Rust + Tokio with 16 connections at 1 vCPU, at its confirmed 7,400. If that no longer passes, or passes with much more to spare, Rattle can't be compared with the existing table until the servers around it are measured again.
+- **Rule for the comparison:** the first number stays as "first working version". Tuned versions get their own rows.
+- **Ran:** nothing yet.
+- **Source:** `scripts/bench/homelab/sweep.py` (`rattle`, `rustClients16`), `charts/stt-bench/values.yaml`.
+
+### 2026-12-27 22:08 — Rattle passes every local check; the second review and a full disk (no capacity measurement)
+
+Results of what was still running in the 21:25 entry above.
+
+- **Full `just conformance`:** all 15 gateways pass the seven cases, Rattle included. This was the second try.
+- **Proof in the pinned Docker build, without network:** proved, and all seven broken versions refused. Also the second try, 14 minutes.
+- **Final gateway image:** unit tests, 16 of 16 socket tests in one run, and conformance three times. Its binary is identical to the development build.
+- **The first tries failed because of the agent.** It ran the proof build beside `just conformance` without checking Docker's disk, and both ended with "No space left on device". The notifications for both said exit code 0, because the last command of each script succeeded; only the logs showed the failure. The agent had by then told the owner that the conformance run had survived.
+- **Second review** (one agent for the code, one for the tests and the write-up, a third to refute the findings): nothing wrong in the gateway's code, and eight valid problems elsewhere. One test passed a gateway whose flush timer drifts by the inference time. Another could have passed one that reads without limit but slowly. Some time limits were too tight for a busy machine. Several statements in `BENCHMARK.md` were wrong or too general. A gateway broken in each of the first two ways now fails its test.
+- **Surprise:** by the second round, the weak spot was no longer the code but the evidence for it: the tests, the claims and the exit codes.
+- **Doubts:** still only emulated, and nothing measured under load.
+- **Source:** `services/rattle/BENCHMARK.md`, `services/rattle/tests/`.

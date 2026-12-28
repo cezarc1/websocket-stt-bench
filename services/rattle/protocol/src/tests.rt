@@ -1,0 +1,471 @@
+//! Each test chooses the bytes and the times, so none of them depends on a clock or a socket.
+
+use crate::infer::{Failure, read_response};
+use crate::session::{Session, Settings};
+
+const SECOND: u64 = 1_000_000;
+const START: &str = "{\"type\":\"start\"}";
+const TEXT: u8 = 1;
+const BINARY: u8 = 2;
+const CLOSE: u8 = 8;
+const PING: u8 = 9;
+const PONG: u8 = 10;
+const REPLY: &str =
+    "{\"rms\":8323.765219801373,\"zero_crossings\":7,\"checksum\":763539697,\"samples\":1280,\"transcript\":\"quick\",\"audio_bytes\":640}";
+
+fn session() -> Session {
+    Session::new(Settings { cpu_passes: 4, model_delay_ms: 75, flush_interval: SECOND }, 0)
+}
+
+fn upgrade() -> Vec<u8> {
+    b"GET /ws/stt HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+      Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        .to_vec()
+}
+
+/// A client's frame.
+fn frame(is_last: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![opcode | if is_last { 0x80 } else { 0 }];
+    match payload.len() {
+        length @ 0..=125 => bytes.push(0x80 | length as u8),
+        length @ 126..=65_535 => {
+            bytes.push(0x80 | 126);
+            bytes.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            bytes.push(0x80 | 127);
+            bytes.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    let key = [0x12u8, 0x34, 0x56, 0x78];
+    bytes.extend_from_slice(&key);
+    for i in 0..payload.len() {
+        bytes.push(payload[i] ^ key[i % 4]);
+    }
+    bytes
+}
+
+fn audio(value: u8) -> Vec<u8> {
+    frame(true, BINARY, &[value; 640])
+}
+
+/// Takes all output. The frames are opcodes with payloads.
+fn written(session: &mut Session, now: u64) -> Vec<u8> {
+    let bytes = session.output().to_vec();
+    if !bytes.is_empty() {
+        session.wrote(bytes.len(), now);
+    }
+    bytes
+}
+
+fn frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut all = Vec::new();
+    while !bytes.is_empty() {
+        let (begin, length) = match bytes[1] {
+            126 => (4, u16::from_be_bytes([bytes[2], bytes[3]]) as usize),
+            length => (2, length as usize),
+        };
+        all.push((bytes[0] & 15, bytes[begin..begin + length].to_vec()));
+        bytes = &bytes[begin + length..];
+    }
+    all
+}
+
+/// A session whose WebSocket opened at time 0.
+fn opened() -> Session {
+    let mut session = session();
+    session.receive(&upgrade(), 0);
+    assert!(written(&mut session, 0).starts_with(b"HTTP/1.1 101 "));
+    session
+}
+
+/// A session that began to stream at time 0.
+fn streaming() -> Session {
+    let mut session = opened();
+    session.receive(&frame(true, TEXT, START.as_bytes()), 0);
+    assert!(session.output().is_empty());
+    session
+}
+
+fn close_code(session: &mut Session, now: u64) -> u16 {
+    let all = frames(&written(session, now));
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].0, CLOSE);
+    assert!(session.has_finished_writing());
+    u16::from_be_bytes([all[0].1[0], all[0].1[1]])
+}
+
+fn text(session: &mut Session, now: u64) -> String {
+    let all = frames(&written(session, now));
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].0, TEXT);
+    String::from_utf8(all[0].1.clone()).unwrap()
+}
+
+fn reply(sent: usize) -> crate::infer::Outcome {
+    read_response(200, REPLY.replace(":640}", &format!(":{sent}}}")).as_bytes(), sent)
+}
+
+#[test]
+fn one_frame_then_silence_gives_an_exact_partial() {
+    let mut session = streaming();
+    session.receive(&audio(1), 20_000);
+    assert_eq!(session.deadline(), Some(SECOND));
+    assert!(session.elapse(SECOND - 1).is_none());
+    assert_eq!(session.elapse(SECOND + 1_250).unwrap(), vec![1; 640]);
+    session.reply(reply(640), SECOND + 80_000);
+    assert_eq!(
+        text(&mut session, SECOND + 80_000),
+        "{\"type\":\"partial\",\"oldest_frame_seq\":1,\"newest_frame_seq\":1,\"frames\":1,\"rms\":8323.765219801373,\
+         \"zero_crossings\":7,\"checksum\":763539697,\"samples\":1280,\"transcript\":\"quick\",\"audio_bytes\":640,\
+         \"cpu_passes\":4,\"model_delay_ms\":75,\"flush_lateness_ms\":1.250,\"inflight_model_jobs\":0}"
+    );
+}
+
+#[test]
+fn inference_that_outlasts_ticks_is_never_doubled() {
+    let mut session = streaming();
+    session.receive(&audio(1), 0);
+    assert_eq!(session.elapse(SECOND).unwrap().len(), 640);
+    session.receive(&audio(2), SECOND + 1);
+    assert!(session.elapse(2 * SECOND).is_none());
+    session.receive(&audio(3), 2 * SECOND + 1);
+    assert!(session.elapse(3 * SECOND).is_none());
+    session.reply(reply(640), 3 * SECOND + 1);
+    assert!(text(&mut session, 3 * SECOND + 1).contains("\"newest_frame_seq\":1,"));
+    let next = session.elapse(4 * SECOND).unwrap();
+    assert!(next[..640] == [2; 640] && next[640..] == [3; 640]);
+    session.reply(reply(1280), 4 * SECOND + 1);
+    assert!(text(&mut session, 4 * SECOND + 1).contains("\"oldest_frame_seq\":2,\"newest_frame_seq\":3,\"frames\":2,"));
+}
+
+#[test]
+fn two_sessions_share_nothing() {
+    let (mut one, mut other) = (streaming(), streaming());
+    one.receive(&audio(1), 0);
+    other.receive(&audio(2), 0);
+    other.receive(&audio(2), 0);
+    assert_eq!(one.elapse(SECOND).unwrap(), vec![1; 640]);
+    assert_eq!(other.elapse(SECOND).unwrap(), vec![2; 1280]);
+    other.reply(reply(1280), SECOND);
+    assert!(one.output().is_empty());
+    assert!(text(&mut other, SECOND).contains("\"newest_frame_seq\":2,"));
+    one.receive(&audio(3), SECOND);
+    other.receive(&audio(4), SECOND);
+    assert!(one.elapse(2 * SECOND).is_none());
+    assert_eq!(other.elapse(2 * SECOND).unwrap(), vec![4; 640]);
+}
+
+#[test]
+fn a_late_reply_after_close_says_nothing() {
+    let mut session = streaming();
+    session.receive(&audio(1), 0);
+    assert!(session.elapse(SECOND).is_some());
+    session.receive(&frame(true, CLOSE, &[]), SECOND);
+    assert_eq!(frames(&written(&mut session, SECOND)), vec![(CLOSE, vec![])]);
+    assert!(session.has_finished_writing());
+    session.reply(reply(640), SECOND + 1);
+    assert!(session.output().is_empty());
+    assert!(!session.has_expired(SECOND + 499_999));
+    assert!(session.has_expired(SECOND + 500_000));
+}
+
+#[test]
+fn a_failed_request_gives_an_error_and_the_next_flush_works() {
+    let mut session = streaming();
+    session.receive(&audio(1), 100_000);
+    assert!(session.elapse(SECOND).is_some());
+    session.receive(&audio(2), SECOND);
+    session.reply(Err(Failure::timeout()), 3 * SECOND);
+    assert_eq!(
+        text(&mut session, 3 * SECOND),
+        "{\"type\":\"error\",\"stage\":\"inference_request\",\"kind\":\"timeout\",\"message\":\"inference took too long\",\
+         \"oldest_frame_seq\":1,\"newest_frame_seq\":1,\"frames\":1,\"audio_bytes\":640,\"oldest_age_ms\":2900.000,\
+         \"newest_age_ms\":2900.000,\"flush_lateness_ms\":0.000,\"inference_elapsed_ms\":2000.000,\
+         \"inflight_gateway_batches\":1,\"gateway_buffer_frames\":1,\"inference_status\":null,\"retryable\":true}"
+    );
+    assert_eq!(session.elapse(3 * SECOND).unwrap(), vec![2; 640]);
+}
+
+#[test]
+fn a_second_reply_is_ignored() {
+    let mut session = streaming();
+    session.receive(&audio(1), 0);
+    assert!(session.elapse(SECOND).is_some());
+    session.reply(reply(640), SECOND);
+    written(&mut session, SECOND);
+    session.reply(reply(640), SECOND);
+    assert!(session.output().is_empty());
+}
+
+#[test]
+fn a_stall_gives_one_late_flush_on_the_same_grid() {
+    let mut session = streaming();
+    session.receive(&audio(1), 0);
+    assert!(session.elapse(3_700_000).is_some());
+    assert_eq!(session.deadline(), Some(4 * SECOND));
+    session.reply(reply(640), 3_700_001);
+    assert!(text(&mut session, 3_700_001).contains("\"flush_lateness_ms\":2700.000,"));
+}
+
+#[test]
+fn silence_never_asks_for_inference() {
+    let mut session = streaming();
+    for second in 1..10 {
+        assert!(session.elapse(second * SECOND).is_none());
+    }
+}
+
+#[test]
+fn the_phase_moves_only_the_grid() {
+    let settings = Settings { cpu_passes: 4, model_delay_ms: 75, flush_interval: SECOND };
+    let mut session = Session::new(settings, 300_000);
+    session.receive(&upgrade(), 0);
+    written(&mut session, 0);
+    session.receive(&frame(true, TEXT, START.as_bytes()), 0);
+    assert_eq!(session.deadline(), Some(1_300_000));
+    assert!(session.elapse(1_300_000).is_none());
+    assert_eq!(session.deadline(), Some(2_300_000));
+}
+
+#[test]
+fn a_full_buffer_stops_reading_and_loses_nothing() {
+    let mut session = streaming();
+    session.receive(&audio(0), 0);
+    assert!(session.elapse(SECOND).is_some());
+    for _ in 0..999 {
+        session.receive(&audio(1), SECOND);
+        assert!(session.wants_input());
+    }
+    // The last read may bring more than fits.
+    let mut more = audio(2);
+    more.extend_from_slice(&audio(3));
+    session.receive(&more, SECOND);
+    assert!(!session.wants_input());
+    session.reply(reply(640), 2 * SECOND);
+    written(&mut session, 2 * SECOND);
+    assert!(!session.wants_input());
+    assert_eq!(session.elapse(2 * SECOND).unwrap().len(), 640_000);
+    assert!(session.wants_input());
+    session.reply(reply(640_000), 2 * SECOND);
+    assert!(text(&mut session, 2 * SECOND).contains("\"oldest_frame_seq\":2,\"newest_frame_seq\":1001,"));
+    assert_eq!(session.elapse(3 * SECOND).unwrap(), vec![3; 640]);
+}
+
+#[test]
+fn a_peer_that_reads_nothing_is_given_up() {
+    let mut session = streaming();
+    session.receive(&frame(true, PING, b"x"), 0);
+    assert!(!session.wants_input());
+    session.wrote(1, 4 * SECOND);
+    assert!(!session.has_expired(8 * SECOND));
+    assert!(session.has_expired(9 * SECOND));
+}
+
+#[test]
+fn every_split_of_the_bytes_means_the_same() {
+    let mut bytes = upgrade();
+    bytes.extend_from_slice(&frame(true, TEXT, START.as_bytes()));
+    for value in 1..4 {
+        bytes.extend_from_slice(&audio(value));
+    }
+    let mut whole = [1u8; 640].to_vec();
+    whole.extend_from_slice(&[2; 640]);
+    whole.extend_from_slice(&[3; 640]);
+    for cut in 0..bytes.len() + 1 {
+        let mut session = session();
+        session.receive(&bytes[..cut], 0);
+        session.receive(&bytes[cut..], 0);
+        assert!(session.elapse(SECOND).unwrap() == whole);
+    }
+    let mut session = session();
+    for i in 0..bytes.len() {
+        session.receive(&bytes[i..i + 1], 0);
+    }
+    assert!(session.elapse(SECOND).unwrap() == whole);
+}
+
+#[test]
+fn a_bad_first_message_closes_with_1002() {
+    let bad = [
+        frame(true, TEXT, b"not-json"),
+        frame(true, TEXT, b""),
+        frame(true, TEXT, b"{}"),
+        frame(true, TEXT, b"\"start\""),
+        frame(true, TEXT, b"{\"type\":\"stop\"}"),
+        frame(true, TEXT, b"{\"type\":1}"),
+        frame(true, TEXT, b"{\"type\":\"start\"} x"),
+        frame(true, TEXT, b"{\"type\":\"start\",}"),
+        frame(true, TEXT, b"{\"type\":\"start\",\"type\":\"start\"}"),
+        frame(true, TEXT, b"{\"type\":\"start\",\"more\":1}"),
+        frame(true, TEXT, &[b' '; 5000]),
+        frame(true, TEXT, &[0xff, 0xfe]),
+        audio(0),
+    ];
+    for message in &bad {
+        let mut session = opened();
+        session.receive(message, 0);
+        assert_eq!(close_code(&mut session, 0), 1002);
+    }
+}
+
+#[test]
+fn start_may_have_space_and_escapes() {
+    for message in [" {\n\t\"type\" : \"start\" }\r\n", "{\"\\u0074ype\":\"st\\u0061rt\"}"] {
+        let mut session = opened();
+        session.receive(&frame(true, TEXT, message.as_bytes()), 0);
+        assert_eq!(session.deadline(), Some(SECOND));
+    }
+}
+
+#[test]
+fn a_bad_size_closes_with_1003() {
+    for size in [0, 10, 639, 641, 4096, 4097, 8193, 65_535, 65_536] {
+        let mut session = streaming();
+        session.receive(&frame(true, BINARY, &vec![0; size]), 0);
+        assert_eq!(close_code(&mut session, 0), 1003);
+    }
+    let mut session = streaming();
+    session.receive(&frame(true, BINARY, &vec![0; 65_537]), 0);
+    assert_eq!(close_code(&mut session, 0), 1009);
+}
+
+#[test]
+fn text_after_start_closes_with_1002() {
+    let mut session = streaming();
+    session.receive(&frame(true, TEXT, START.as_bytes()), 0);
+    assert_eq!(close_code(&mut session, 0), 1002);
+}
+
+#[test]
+fn broken_frames_close_with_1002() {
+    // No mask, a reserved bit, a continuation of nothing, and a long ping.
+    for bytes in [vec![0x82, 0], vec![0xc2, 0x80, 0, 0, 0, 0], frame(true, 0, b"x"), frame(true, PING, &[0; 126])] {
+        let mut session = streaming();
+        session.receive(&bytes, 0);
+        assert_eq!(close_code(&mut session, 0), 1002);
+    }
+}
+
+#[test]
+fn fragments_make_one_frame_with_pings_between() {
+    for size in [1, 213, 320, 639] {
+        let mut session = streaming();
+        let payload = [7u8; 640];
+        let mut at = 0;
+        while at < 640 {
+            let end = (at + size).min(640);
+            session.receive(&frame(end == 640, if at == 0 { BINARY } else { 0 }, &payload[at..end]), 0);
+            if end < 640 {
+                session.receive(&frame(true, PING, b"hi"), 0);
+                assert_eq!(frames(&written(&mut session, 0)), vec![(PONG, b"hi".to_vec())]);
+            }
+            at = end;
+        }
+        assert_eq!(session.elapse(SECOND).unwrap(), payload.to_vec());
+    }
+}
+
+#[test]
+fn fragments_of_a_bad_size_or_order_are_refused() {
+    let mut session = streaming();
+    session.receive(&frame(false, BINARY, &[0; 640]), 0);
+    session.receive(&frame(true, 0, &[0; 1]), 0);
+    assert_eq!(close_code(&mut session, 0), 1003);
+    let mut session = streaming();
+    session.receive(&frame(false, BINARY, &[0; 4096]), 0);
+    session.receive(&frame(true, 0, &[0; 4097]), 0);
+    assert_eq!(close_code(&mut session, 0), 1003);
+    let mut session = streaming();
+    session.receive(&frame(false, BINARY, &[0; 10]), 0);
+    session.receive(&audio(0), 0);
+    assert_eq!(close_code(&mut session, 0), 1002);
+}
+
+#[test]
+fn a_ping_gets_its_pong_before_and_after_start() {
+    let mut session = opened();
+    session.receive(&frame(true, PING, b"abc"), 0);
+    assert_eq!(frames(&written(&mut session, 0)), vec![(PONG, b"abc".to_vec())]);
+    session.receive(&frame(true, PONG, b"abc"), 0);
+    session.receive(&frame(true, TEXT, START.as_bytes()), 0);
+    session.receive(&frame(true, PING, b""), 0);
+    assert_eq!(frames(&written(&mut session, 0)), vec![(PONG, vec![])]);
+}
+
+#[test]
+fn a_close_is_echoed_at_every_stage() {
+    let mut session = opened();
+    session.receive(&frame(true, CLOSE, &1000u16.to_be_bytes()), 0);
+    assert_eq!(close_code(&mut session, 0), 1000);
+    let mut session = streaming();
+    session.receive(&frame(false, BINARY, &[0; 10]), 0);
+    session.receive(&frame(true, CLOSE, &1001u16.to_be_bytes()), 0);
+    assert_eq!(close_code(&mut session, 0), 1001);
+    session.receive(&audio(0), 0);
+    assert!(session.output().is_empty());
+}
+
+#[test]
+fn plain_requests() {
+    let mut session = session();
+    session.receive(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /nothing HTTP/1.1\r\nHost: x\r\n\r\n", 0);
+    let text = String::from_utf8(written(&mut session, 0)).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.contains("{\"ok\":true,\"runtime\":\"rattle\"}HTTP/1.1 404 "));
+    assert!(!session.has_finished_writing());
+    for request in ["GET /ws/stt HTTP/1.1\r\nHost: x\r\n\r\n", "POST /health HTTP/1.1\r\nHost: x\r\n\r\n", "junk\r\n\r\n"] {
+        let mut session = crate::tests::session();
+        session.receive(request.as_bytes(), 0);
+        assert!(written(&mut session, 0).starts_with(b"HTTP/1.1 400 "));
+        assert!(session.has_finished_writing());
+    }
+}
+
+#[test]
+fn responses_are_read_strictly() {
+    assert!(read_response(200, REPLY.as_bytes(), 640).is_ok());
+    let bad = [
+        REPLY.replace("7,", "7,\"zero_crossings\":7,"),
+        REPLY.replace("\"samples\":1280,", ""),
+        REPLY.replace("{", "{\"more\":1,"),
+        REPLY.replace("1280", "1280.0"),
+        REPLY.replace("1280", "-1"),
+        REPLY.replace("1280", "01280"),
+        REPLY.replace("763539697", "4294967296"),
+        REPLY.replace("8323.765219801373", "NaN"),
+        REPLY.replace("8323.765219801373", "1e999"),
+        REPLY.replace("8323.765219801373", "\"1\""),
+        REPLY.replace("\"quick\"", "null"),
+        REPLY.replace("quick", "\\ud800"),
+        REPLY.replace("}", "}}"),
+        REPLY[..60].to_string(),
+        String::new(),
+    ];
+    for text in &bad {
+        let failure = read_response(200, text.as_bytes(), 640).err().unwrap();
+        assert_eq!(failure.kind, "parse_error");
+    }
+    assert_eq!(read_response(200, REPLY.as_bytes(), 1280).err().unwrap().message, "inference response is for other audio");
+}
+
+#[test]
+fn statuses_become_failures() {
+    for (status, kind, retryable) in [(429, "http_429", true), (500, "http_5xx", true), (404, "http_5xx", false), (0, "http_5xx", false)] {
+        let failure = read_response(status, REPLY.as_bytes(), 640).err().unwrap();
+        assert!(failure.kind == kind && failure.retryable == retryable && failure.status == Some(status));
+    }
+}
+
+#[test]
+fn a_transcript_is_escaped_and_bounded() {
+    let mut session = streaming();
+    session.receive(&audio(1), 0);
+    assert!(session.elapse(SECOND).is_some());
+    let odd = REPLY.replace("quick", "a\\\"\\\\\\n\\u00e9\\ud83d\\ude00");
+    session.reply(read_response(200, odd.as_bytes(), 640), SECOND);
+    assert!(text(&mut session, SECOND).contains("\"transcript\":\"a\\\"\\\\\\u000aé😀\","));
+    session.receive(&audio(1), SECOND);
+    assert!(session.elapse(2 * SECOND).is_some());
+    session.reply(read_response(200, REPLY.replace("quick", &"x".repeat(5000)).as_bytes(), 640), 2 * SECOND);
+    assert!(text(&mut session, 2 * SECOND).contains("\"kind\":\"parse_error\""));
+}

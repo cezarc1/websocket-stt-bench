@@ -1,0 +1,161 @@
+//! A strict reader for flat JSON objects, and the escaping of strings.
+
+/// Reads one object that fills the whole text, and hands each key to `field`, which has to read the value.
+pub fn object<F: FnMut(&str, &mut Reader<'_>) -> Option<()>>(text: &str, mut field: F) -> Option<()> {
+    let mut reader = Reader { text, at: 0 };
+    reader.expect(b'{')?;
+    if !reader.take(b'}') {
+        loop {
+            let key = reader.string()?;
+            reader.expect(b':')?;
+            field(&key, &mut reader)?;
+            if !reader.take(b',') {
+                break;
+            }
+        }
+        reader.expect(b'}')?;
+    }
+    reader.skip_space();
+    if reader.at == text.len() { Some(()) } else { None }
+}
+
+pub struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn skip_space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// Skips space, and then this byte if it comes next.
+    fn take(&mut self, byte: u8) -> bool {
+        self.skip_space();
+        let is_next = self.peek() == Some(byte);
+        if is_next {
+            self.at += 1;
+        }
+        is_next
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        if self.take(byte) { Some(()) } else { None }
+    }
+
+    pub fn string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut value = String::new();
+        loop {
+            let begin = self.at;
+            while !matches!(self.peek()?, b'"' | b'\\' | 0..=0x1f) {
+                self.at += 1;
+            }
+            value.push_str(self.text.get(begin..self.at)?);
+            let stop = self.peek()?;
+            self.at += 1;
+            match stop {
+                b'"' => return Some(value),
+                b'\\' => value.push(self.escape()?),
+                _ => return None,
+            }
+        }
+    }
+
+    fn escape(&mut self) -> Option<char> {
+        let kind = self.peek()?;
+        self.at += 1;
+        Some(match kind {
+            b'"' | b'\\' | b'/' => kind as char,
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let first = self.hex4()?;
+                if !(0xd800..0xdc00).contains(&first) {
+                    // This refuses a low half that stands alone.
+                    return char::from_u32(first);
+                }
+                if self.text.as_bytes().get(self.at..self.at + 2)? != b"\\u" {
+                    return None;
+                }
+                self.at += 2;
+                let second = self.hex4()?;
+                if !(0xdc00..0xe000).contains(&second) {
+                    return None;
+                }
+                return char::from_u32(0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00));
+            }
+            _ => return None,
+        })
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..4 {
+            value = value * 16 + (self.peek()? as char).to_digit(16)?;
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    fn digits(&mut self) -> Option<()> {
+        let begin = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        if self.at > begin { Some(()) } else { None }
+    }
+
+    /// The text of a number, exactly as it was written.
+    pub fn number(&mut self) -> Option<&'a str> {
+        self.skip_space();
+        let begin = self.at;
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        if self.peek() == Some(b'0') {
+            self.at += 1;
+        } else {
+            self.digits()?;
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            self.digits()?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            self.digits()?;
+        }
+        self.text.get(begin..self.at)
+    }
+
+    pub fn whole(&mut self) -> Option<u64> {
+        self.number()?.parse().ok()
+    }
+}
+
+/// Appends a JSON string, with its quotes.
+pub fn write_string(out: &mut String, value: &str) {
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0}'..='\u{1f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}

@@ -1,0 +1,88 @@
+//! One task per connection. It waits for the socket, the clock and the pending request at once.
+
+use crate::upstream::Upstream;
+use async_kit::{Either, select};
+use rattle_async::Handle;
+use rattle_async::net::TcpStream;
+use std::future::pending;
+use std::net::Shutdown;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use stt_protocol::infer::{Failure, Outcome};
+use stt_protocol::session::{Session, Settings};
+
+pub async fn run(
+    handle: Handle,
+    upstream: Arc<Upstream>,
+    stream: TcpStream,
+    settings: Settings,
+    phase: u64,
+    number: usize,
+) {
+    if stream.get().set_nodelay(true).is_err() {
+        return;
+    }
+    let begun = Instant::now();
+    let now = || begun.elapsed().as_micros() as u64;
+    let (mut reader, mut writer) = stream.split();
+    let mut buffer = [0; 4096];
+    let mut session = Session::new(settings, phase);
+    // It never holds more than one request, and cancels it when this task ends.
+    let mut requests = handle.set::<Outcome>();
+    let mut is_shut = false;
+    loop {
+        if session.has_finished_writing() && !is_shut {
+            is_shut = true;
+            if writer.get().shutdown(Shutdown::Write).is_err() {
+                return;
+            }
+        }
+        let read = async {
+            if !session.wants_input() {
+                pending::<()>().await;
+            }
+            reader.read(&mut buffer).await
+        };
+        let write = async {
+            if session.output().is_empty() {
+                pending::<()>().await;
+            }
+            writer.write(session.output()).await
+        };
+        let timer = async {
+            match session.deadline() {
+                Some(time) => handle.sleep(Duration::from_micros(time.saturating_sub(now()))).await,
+                None => pending::<()>().await,
+            }
+        };
+        let reply = async {
+            // An empty set would answer at once.
+            if !session.awaits_reply() {
+                pending::<()>().await;
+            }
+            requests.next().await
+        };
+        match select(select(read, write), select(timer, reply)).await {
+            Either::First(Either::First(Ok(count))) if count > 0 => session.receive(&buffer[..count], now()),
+            Either::First(Either::Second(Ok(count))) if count > 0 => session.wrote(count, now()),
+            // The peer is gone.
+            Either::First(_) => return,
+            Either::Second(Either::First(())) => {
+                if session.has_expired(now()) {
+                    return;
+                }
+                if let Some(audio) = session.elapse(now()) {
+                    let (handle, upstream) = (handle.clone(), upstream.clone());
+                    requests.spawn(async move { upstream.infer(&handle, number, audio).await });
+                }
+            }
+            Either::Second(Either::Second(outcome)) => {
+                let outcome = match outcome {
+                    Some(Ok(outcome)) => outcome,
+                    _ => Err(Failure::connection("inference request was canceled")),
+                };
+                session.reply(outcome, now());
+            }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+-- Both are by induction on the history.
+from Rattle.stt_core.specs.Flights use
+    Event, Follows, History, Moves, NeverTwo, NoGaps, WaitsForEnd, ends, hears, skips, starts
+from Rattle.stt_core.types use Flight
+from RattleGenerated.Prelude use List, [], false, true, ℕ, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use refl
+
+waits : (old new : Flight) (later : List Event) → History later old new → old.pending ≡ true → WaitsForEnd later
+unfolding History WaitsForEnd
+waits old new [] _ _ = tt
+waits old new (hears ∷ later) (next, step, rest) is = waits next new later rest (grind only (step, is))
+waits old new (starts _ _ ∷ later) (next, step, rest) is = absurd (grind only (step, is))
+waits old new (skips ∷ later) (next, step, rest) is = waits next new later rest (grind only (step, is))
+waits old new (ends ∷ later) _ _ = tt
+
+pub never_two : NeverTwo
+unfolding History
+never_two old new oldest newest later (next, step, rest) = waits next new later rest (grind only step)
+
+follows : (old new : Flight) (sent : ℕ) (events : List Event) → History events old new → old.sent ≡ sent
+    → Follows sent events
+unfolding History Follows
+follows old new sent [] _ _ = tt
+follows old new sent (hears ∷ later) (next, step, rest) is = follows next new sent later rest (grind only (step, is))
+follows old new sent (starts oldest newest ∷ later) (next, step, rest) is =
+    (grind only (step, is), grind only step, follows next new newest later rest (grind only step))
+follows old new sent (skips ∷ later) (next, step, rest) is = follows next new sent later rest (grind only (step, is))
+follows old new sent (ends ∷ later) (next, step, rest) is = follows next new sent later rest (grind only (step, is))
+
+pub no_gaps : NoGaps
+no_gaps old new events history = follows old new old.sent events history refl

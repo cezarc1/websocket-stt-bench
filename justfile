@@ -242,6 +242,31 @@ ocaml-epoll-test:
     platform="${OCAMLEPOLL_PLATFORM:-$default_platform}"; \
     docker buildx build --platform "$platform" -f docker/ocaml-epoll.Dockerfile --target build .
 
+# Build the Rattle gateway's image, which runs its unit tests.
+rattle-build:
+    docker build --platform linux/amd64 -t stt-rattle:local -f docker/rattle.Dockerfile .
+
+# Check the proof of services/rattle/core, and that it refuses broken versions (~10 min cold).
+rattle-proof:
+    docker build --platform linux/amd64 --target proof -t stt-rattle-proof:local -f docker/rattle.Dockerfile .
+
+# Edge cases over sockets and conformance, against the real simulator. Needs cargo and Python 3.10+ here.
+rattle-test: rattle-build
+    cargo build --locked -p stt-inference-server -p stt-loadgen --bin stt-inference-server --bin stt-conformance
+    services/rattle/tests/run.sh stt-rattle:local
+
+rattle-check: rattle-test rattle-proof
+
+rattle-conformance:
+    cleanup() { docker compose --profile single --profile loadgen down >/dev/null 2>&1 || true; }; \
+    trap cleanup EXIT; \
+    docker compose --profile single --profile loadgen build inference-server rattle-single loadgen; \
+    docker compose --profile single up -d --no-build inference-server rattle-single; \
+    docker compose --profile loadgen run --rm --no-deps \
+      --entrypoint /usr/local/bin/stt-conformance \
+      loadgen \
+      --service rattle-single=ws://rattle-single:9500/ws/stt
+
 oxcaml-epoll-conformance:
     cleanup() { docker compose --profile single --profile loadgen down >/dev/null 2>&1 || true; }; \
     trap cleanup EXIT; \
@@ -350,7 +375,8 @@ conformance: compose-build
       ocaml-oxcaml-single \
       ocaml-oxcaml-epoll-single \
       ocaml-epoll-single \
-      ocaml-websocket-async-single; \
+      ocaml-websocket-async-single \
+      rattle-single; \
     docker compose --profile loadgen run --rm --no-deps \
       --entrypoint /usr/local/bin/stt-conformance \
       loadgen \
@@ -367,7 +393,8 @@ conformance: compose-build
       --service ocaml-oxcaml-single=ws://ocaml-oxcaml-single:9000/ws/stt \
       --service ocaml-oxcaml-epoll-single=ws://ocaml-oxcaml-epoll-single:9200/ws/stt \
       --service ocaml-epoll-single=ws://ocaml-epoll-single:9300/ws/stt \
-      --service ocaml-websocket-async-single=ws://ocaml-websocket-async-single:9100/ws/stt
+      --service ocaml-websocket-async-single=ws://ocaml-websocket-async-single:9100/ws/stt \
+      --service rattle-single=ws://rattle-single:9500/ws/stt
 
 compose-single:
     docker compose --profile single up --build

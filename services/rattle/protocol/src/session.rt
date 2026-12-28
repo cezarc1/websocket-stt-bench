@@ -1,0 +1,424 @@
+//! One connection, from the HTTP request to the last byte. All times are microseconds of one monotonic clock.
+
+use crate::infer::{Failure, Outcome, Transcription};
+use crate::json;
+use std::mem;
+use stt_core::{Batch, Flight};
+use wire_core::fragments::streaming::Stream;
+use wire_core::websocket::{self, Opcode};
+use wire_core::{Output, http};
+
+pub const FRAME_BYTES: usize = 640;
+const LARGEST_MESSAGE: u64 = 65_536;
+/// The most that wire-core puts in one frame, with room for the header.
+const OUTPUT_BYTES: usize = 4096 + 16;
+const USUAL_BATCH_BYTES: usize = 50 * FRAME_BYTES;
+
+const PROTOCOL_ERROR: u16 = 1002;
+const UNSUPPORTED_DATA: u16 = 1003;
+const INVALID_TEXT: u16 = 1007;
+
+/// How long to wait for the peer to close its side, so that a reset doesn't destroy our last bytes.
+const LINGER: u64 = 500_000;
+/// How long a peer may take none of the bytes that wait for it.
+const STALL: u64 = 5_000_000;
+
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub cpu_passes: u32,
+    pub model_delay_ms: u64,
+    pub flush_interval: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Http,
+    /// The WebSocket is open, and `start` has not come yet.
+    Opened,
+    Streaming,
+    /// Input is thrown away. The connection ends when the peer closes it, or at the deadline.
+    Closing,
+}
+
+/// What a request's reply has to say about its audio.
+struct Sent {
+    batch: Batch,
+    bytes: usize,
+    lateness: u64,
+    oldest_at: u64,
+    newest_at: u64,
+    at: u64,
+}
+
+pub struct Session {
+    settings: Settings,
+    /// How long after the first interval this session's flushes come.
+    phase: u64,
+    stage: Stage,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    written: usize,
+    /// When to give up: on a peer that takes no bytes, or on one that doesn't close.
+    give_up: Option<u64>,
+    flush_due: u64,
+    /// The message that comes in fragments or in a large frame.
+    partial_message: Option<Box<Stream>>,
+    flight: Flight,
+    sent: Option<Sent>,
+    audio: Vec<u8>,
+    oldest_at: u64,
+    newest_at: u64,
+}
+
+impl Session {
+    pub fn new(settings: Settings, phase: u64) -> Session {
+        Session {
+            settings,
+            phase,
+            stage: Stage::Http,
+            input: Vec::new(),
+            output: Vec::new(),
+            written: 0,
+            give_up: None,
+            flush_due: 0,
+            partial_message: None,
+            flight: Flight::new(),
+            sent: None,
+            audio: Vec::new(),
+            oldest_at: 0,
+            newest_at: 0,
+        }
+    }
+
+    /// The bytes to write next.
+    pub fn output(&self) -> &[u8] {
+        &self.output[self.written..]
+    }
+
+    pub fn wrote(&mut self, count: usize, now: u64) {
+        self.written += count;
+        if self.written < self.output.len() {
+            self.give_up = Some(now + STALL);
+            return;
+        }
+        self.output.clear();
+        self.written = 0;
+        self.give_up = if self.stage == Stage::Closing { Some(now + LINGER) } else { None };
+    }
+
+    /// Whether all is said, so that the write side can be shut.
+    pub fn has_finished_writing(&self) -> bool {
+        self.stage == Stage::Closing && self.output.is_empty()
+    }
+
+    /// While this is false, TCP holds the peer back.
+    pub fn wants_input(&self) -> bool {
+        self.output.is_empty() && (self.stage != Stage::Streaming || self.flight.has_room())
+    }
+
+    /// When to call `elapse` next.
+    pub fn deadline(&self) -> Option<u64> {
+        match (self.stage, self.give_up) {
+            (Stage::Streaming, Some(give_up)) => Some(give_up.min(self.flush_due)),
+            (Stage::Streaming, None) => Some(self.flush_due),
+            (_, give_up) => give_up,
+        }
+    }
+
+    pub fn has_expired(&self, now: u64) -> bool {
+        matches!(self.give_up, Some(time) if time <= now)
+    }
+
+    /// Takes bytes from the peer.
+    pub fn receive(&mut self, bytes: &[u8], now: u64) {
+        self.input.extend_from_slice(bytes);
+        self.read_input(now);
+    }
+
+    /// Flushes if it is time. This gives the audio to send, and then `reply` has to be called once with its outcome.
+    pub fn elapse(&mut self, now: u64) -> Option<Vec<u8>> {
+        if self.stage != Stage::Streaming || now < self.flush_due {
+            return None;
+        }
+        let lateness = now - self.flush_due;
+        let interval = self.settings.flush_interval;
+        // Flushes that were missed don't come later in a burst.
+        self.flush_due += (lateness / interval + 1) * interval;
+        let batch = self.flight.tick()?;
+        let audio = mem::take(&mut self.audio);
+        self.sent = Some(Sent {
+            batch,
+            bytes: audio.len(),
+            lateness,
+            oldest_at: self.oldest_at,
+            newest_at: self.newest_at,
+            at: now,
+        });
+        // There is room again for frames that had to wait.
+        self.read_input(now);
+        Some(audio)
+    }
+
+    pub fn awaits_reply(&self) -> bool {
+        self.flight.is_pending()
+    }
+
+    /// Takes the outcome of the pending request, which has to be over.
+    pub fn reply(&mut self, outcome: Outcome, now: u64) {
+        let Some(sent) = self.sent.take() else {
+            return;
+        };
+        self.flight.finish();
+        if self.stage != Stage::Streaming {
+            return;
+        }
+        let failure = match outcome {
+            Ok(result) => {
+                if self.say(Opcode::Text, self.partial(&sent, &result).as_bytes(), now) {
+                    return;
+                }
+                Failure::unusable("inference response is too long")
+            }
+            Err(failure) => failure,
+        };
+        self.say(Opcode::Text, self.error(&sent, &failure, now).as_bytes(), now);
+    }
+
+    fn read_input(&mut self, now: u64) {
+        let mut input = mem::take(&mut self.input);
+        let mut at = 0;
+        while at < input.len() && self.stage != Stage::Closing {
+            if self.stage == Stage::Streaming && !self.flight.has_room() {
+                break;
+            }
+            let count = if self.stage == Stage::Http {
+                self.read_request(&input[at..], now)
+            } else {
+                match self.read_frame(&mut input[at..], now) {
+                    Ok(count) => count,
+                    Err(code) => {
+                        // Text that isn't UTF-8 is one more way to not be `start`.
+                        let is_bad_start = self.stage == Stage::Opened && code == INVALID_TEXT;
+                        let code = if is_bad_start { PROTOCOL_ERROR } else { code };
+                        self.close(&code.to_be_bytes(), now);
+                        0
+                    }
+                }
+            };
+            if count == 0 {
+                break;
+            }
+            at += count;
+        }
+        if self.stage != Stage::Closing {
+            input.drain(..at);
+            self.input = input;
+        }
+    }
+
+    /// Gives how many bytes it used, or 0 if it needs more.
+    fn read_request(&mut self, input: &[u8], now: u64) -> usize {
+        let request = match http::parse(input) {
+            Ok(Some(request)) => request,
+            Ok(None) => return 0,
+            Err(()) => {
+                self.write(now, |out| http::bad_request(out));
+                self.stage = Stage::Closing;
+                return 0;
+            }
+        };
+        let mut closes = request.close;
+        match (request.target.split('?').next(), &request.accept) {
+            (Some("/health"), _) => {
+                self.write(now, |out| http::ok(out, b"{\"ok\":true,\"runtime\":\"rattle\"}", closes));
+            }
+            (Some("/ws/stt"), Some(accept)) => {
+                self.write(now, |out| http::upgrade(out, accept));
+                self.stage = Stage::Opened;
+            }
+            (Some("/ws/stt"), None) => {
+                self.write(now, |out| http::bad_request(out));
+                closes = true;
+            }
+            _ => {
+                self.write(now, |out| http::not_found(out, closes));
+            }
+        }
+        if closes {
+            self.stage = Stage::Closing;
+        }
+        request.consumed
+    }
+
+    /// Gives how many bytes it used, or 0 if it needs more. An error is the code to close with.
+    fn read_frame(&mut self, input: &mut [u8], now: u64) -> Result<usize, u16> {
+        let first = input[0];
+        let is_split = match &self.partial_message {
+            Some(message) => message.in_frame() || !message.is_control(first),
+            None => matches!(first, 1 | 2),
+        };
+        if is_split {
+            return self.read_part(input, now);
+        }
+        let frame = match websocket::decode(input) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(0),
+            // The frame may still be one that we allow, and it is whole in the input.
+            Err(1009) => return self.read_part(input, now),
+            Err(code) => return Err(code),
+        };
+        match frame.opcode {
+            Opcode::Ping => {
+                self.say(Opcode::Pong, frame.payload, now);
+            }
+            Opcode::Pong => {}
+            Opcode::Close => self.close(frame.payload, now),
+            Opcode::Text | Opcode::Binary => self.read_message(frame.opcode, frame.payload, now)?,
+        }
+        Ok(frame.consumed)
+    }
+
+    fn read_part(&mut self, input: &[u8], now: u64) -> Result<usize, u16> {
+        let mut message = self.partial_message.take().unwrap_or_else(|| Box::new(Stream::new()));
+        let count = message.consume(input, LARGEST_MESSAGE)?;
+        if count > 0 {
+            if let Some((opcode, payload)) = message.message() {
+                self.read_message(opcode, payload, now)?;
+                return Ok(count);
+            }
+            if let Some(chunk) = message.chunk() {
+                // Only a message above 4096 bytes comes in chunks, and none of those is valid.
+                return Err(match chunk.opcode {
+                    Opcode::Binary if self.stage == Stage::Streaming => UNSUPPORTED_DATA,
+                    _ => PROTOCOL_ERROR,
+                });
+            }
+        }
+        self.partial_message = Some(message);
+        Ok(count)
+    }
+
+    fn read_message(&mut self, opcode: Opcode, payload: &[u8], now: u64) -> Result<(), u16> {
+        if self.stage == Stage::Opened {
+            if !matches!(opcode, Opcode::Text) || !is_start(payload) {
+                return Err(PROTOCOL_ERROR);
+            }
+            self.stage = Stage::Streaming;
+            self.flush_due = now + self.settings.flush_interval + self.phase;
+            return Ok(());
+        }
+        if !matches!(opcode, Opcode::Binary) {
+            return Err(PROTOCOL_ERROR);
+        }
+        // `read_input` has made sure of the room.
+        if payload.len() != FRAME_BYTES || !self.flight.hear() {
+            return Err(UNSUPPORTED_DATA);
+        }
+        if self.audio.is_empty() {
+            self.audio.reserve(USUAL_BATCH_BYTES);
+            self.oldest_at = now;
+        }
+        self.newest_at = now;
+        self.audio.extend_from_slice(payload);
+        Ok(())
+    }
+
+    fn close(&mut self, payload: &[u8], now: u64) {
+        self.say(Opcode::Close, payload, now);
+        self.give_up.get_or_insert(now + LINGER);
+        self.stage = Stage::Closing;
+    }
+
+    /// Queues one frame, or gives false if it is too long.
+    fn say(&mut self, opcode: Opcode, payload: &[u8], now: u64) -> bool {
+        self.write(now, |out| {
+            websocket::encode(out, opcode, payload);
+        })
+    }
+
+    fn write<F: FnOnce(&mut Output<'_>)>(&mut self, now: u64, encode: F) -> bool {
+        let mut bytes = [0; OUTPUT_BYTES];
+        let mut out = Output::new(&mut bytes);
+        encode(&mut out);
+        let count = out.length();
+        if self.output.is_empty() && count > 0 {
+            self.give_up = Some(now + STALL);
+        }
+        self.output.extend_from_slice(&bytes[..count]);
+        count > 0
+    }
+
+    fn partial(&self, sent: &Sent, result: &Transcription) -> String {
+        let mut transcript = String::new();
+        json::write_string(&mut transcript, &result.transcript);
+        // The request that this answers is over, so no job is in flight.
+        format!(
+            "{{\"type\":\"partial\",\"oldest_frame_seq\":{},\"newest_frame_seq\":{},\"frames\":{},\
+             \"rms\":{},\"zero_crossings\":{},\"checksum\":{},\"samples\":{},\"transcript\":{},\
+             \"audio_bytes\":{},\"cpu_passes\":{},\"model_delay_ms\":{},\"flush_lateness_ms\":{},\
+             \"inflight_model_jobs\":0}}",
+            sent.batch.oldest,
+            sent.batch.newest,
+            sent.bytes / FRAME_BYTES,
+            result.rms,
+            result.zero_crossings,
+            result.checksum,
+            result.samples,
+            transcript,
+            result.audio_bytes,
+            self.settings.cpu_passes,
+            self.settings.model_delay_ms,
+            millis(sent.lateness),
+        )
+    }
+
+    fn error(&self, sent: &Sent, failure: &Failure, now: u64) -> String {
+        let mut message = String::new();
+        json::write_string(&mut message, &failure.message);
+        let status = match failure.status {
+            Some(status) => status.to_string(),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"type\":\"error\",\"stage\":\"{}\",\"kind\":\"{}\",\"message\":{},\
+             \"oldest_frame_seq\":{},\"newest_frame_seq\":{},\"frames\":{},\"audio_bytes\":{},\
+             \"oldest_age_ms\":{},\"newest_age_ms\":{},\"flush_lateness_ms\":{},\
+             \"inference_elapsed_ms\":{},\"inflight_gateway_batches\":1,\"gateway_buffer_frames\":{},\
+             \"inference_status\":{},\"retryable\":{}}}",
+            failure.stage,
+            failure.kind,
+            message,
+            sent.batch.oldest,
+            sent.batch.newest,
+            sent.bytes / FRAME_BYTES,
+            sent.bytes,
+            millis(now - sent.oldest_at),
+            millis(now - sent.newest_at),
+            millis(sent.lateness),
+            millis(now - sent.at),
+            self.audio.len() / FRAME_BYTES,
+            status,
+            failure.retryable,
+        )
+    }
+}
+
+/// `{"type":"start"}` and nothing else.
+fn is_start(text: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let mut is_seen = false;
+    let read = json::object(text, |key, value| {
+        if is_seen || key != "type" || value.string()? != "start" {
+            return None;
+        }
+        is_seen = true;
+        Some(())
+    });
+    read.is_some() && is_seen
+}
+
+fn millis(micros: u64) -> String {
+    format!("{}.{:03}", micros / 1000, micros % 1000)
+}

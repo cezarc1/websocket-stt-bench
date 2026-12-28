@@ -111,6 +111,15 @@ x-ocaml-stock-epoll-build: &ocaml-stock-epoll-build
     YOJSON_VERSION: "2.2.2"
     ALCOTEST_VERSION: "1.9.0"
 
+x-rattle-build: &rattle-build
+  context: .
+  dockerfile: docker/rattle.Dockerfile
+  # Rattle's compiler and its programs need x86-64 with AVX2, so an Apple
+  # Silicon Mac builds and runs them under emulation.
+  platforms: ["linux/amd64"]
+  args:
+    DEBIAN_RUNTIME_IMAGE: "debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
+
 # FLUSH_INTERVAL_MS: gateway-to-inference batch cadence. Clients still upload
 # 20 ms PCM frames immediately, but gateways flush larger per-session batches
 # to reduce backend request overhead. The primary benchmark profile uses 1000 ms.
@@ -241,6 +250,15 @@ x-ocaml-websocket-env: &ocaml-websocket-env
   FLUSH_INTERVAL_MS: "1000"
   FLUSH_PHASE_JITTER_MS: "1000"
   PORT: "9100"
+  INFERENCE_URL: "http://inference-server:9000"
+
+x-rattle-env: &rattle-env
+  CPU_PASSES: "4"
+  MODEL_DELAY_MS: "75"
+  INFERENCE_HTTP_CLIENTS: "32"
+  FLUSH_INTERVAL_MS: "1000"
+  FLUSH_PHASE_JITTER_MS: "1000"
+  PORT: "9500"
   INFERENCE_URL: "http://inference-server:9000"
 
 # All gateway services depend on a healthy inference-server. Without this,
@@ -684,6 +702,21 @@ services:
       WORKER_THREADS: "4"
     ports:
       - "9101:9100"
+
+  # Rattle gateway: only its flush decision is proved, and the build of the
+  # executable checks no proof (services/rattle/BENCHMARK.md).
+  rattle-single:
+    <<: *app-single
+    platform: linux/amd64
+    init: true
+    profiles: ["single"]
+    build: *rattle-build
+    depends_on: *needs-inference
+    environment:
+      <<: *rattle-env
+      WORKER_THREADS: "1"
+    ports:
+      - "9501:9500"
 
   loadgen:
     <<: *loadgen-limits

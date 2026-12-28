@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "stt_protocol",
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core:stt_core",
+        "@rattle//library/std",
+        "@rattlewire//wire-core:wire_core",
+    ],
+)
+
+rattle_test(
+    name = "protocol_test",
+    crate = ":stt_protocol",
+    proved = False,
+)
