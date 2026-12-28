@@ -51,6 +51,8 @@ GATEWAYS = {
     "rust": ("stt-rust-axum-gateway", 3000, 3250),
     "ocamlOxcamlEpoll": ("stt-ocaml-oxcaml-epoll-gateway", 9200, 2800),
     "ocamlEpoll": ("stt-ocaml-epoll-gateway", 9300, 4800),
+    # Never measured: 200 streams on one connection at ~95 ms each is ~2,000.
+    "bloodVein": ("stt-blood-vein-gateway", 9400, 2000),
     "javaHelidonNima": ("stt-java-helidon-nima-gateway", 5000, 2400),
     "typescriptBun": ("stt-typescript-bun-gateway", 7000, 2200),
     "goNethttp": ("stt-go-nethttp-gateway", 6000, 2400),
@@ -69,6 +71,7 @@ GATEWAYS_2V = {
     "cpp23UWebsockets-2vcpu": ("stt-cpp23-uwebsockets-2vcpu-gateway", 1500, 5200, "cpp23UWebsockets2cpu", []),
     "rust-2vcpu": ("stt-rust-axum-gateway", 3000, 4800, "rust", _CPU2 + ["env.WORKER_THREADS=2"]),
     "ocamlOxcamlEpoll-2vcpu": ("stt-ocaml-oxcaml-epoll-gateway", 9200, 2800, "ocamlOxcamlEpoll", _CPU2),
+    "bloodVein-2vcpu": ("stt-blood-vein-gateway", 9400, 2000, "bloodVein", _CPU2),
     "javaHelidonNima-2vcpu": ("stt-java-helidon-nima-2vcpu-gateway", 5000, 3400, "javaHelidonNima2cpu", []),
     "goNethttp-2vcpu": ("stt-go-nethttp-2vcpu-gateway", 6000, 3900, "goNethttp2cpu", []),
     "ocamlOxcaml-2vcpu": ("stt-ocaml-oxcaml-2vcpu-gateway", 9000, 2100, "ocamlOxcaml2cpu", []),

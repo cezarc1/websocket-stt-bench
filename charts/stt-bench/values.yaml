@@ -368,6 +368,21 @@ gateways:
       limits:
         cpu: "1"
         memory: 4Gi
+  # One process, one thread, at either pod size.
+  bloodVein:
+    enabled: true
+    name: stt-blood-vein-gateway
+    image: blood-vein
+    replicas: 0
+    port: 9400
+    env: {}
+    resources:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+      limits:
+        cpu: "1"
+        memory: 4Gi
   ocamlOxcaml2cpu:
     enabled: true
     name: stt-ocaml-oxcaml-2vcpu-gateway

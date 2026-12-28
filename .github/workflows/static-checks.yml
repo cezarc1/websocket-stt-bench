@@ -67,6 +67,9 @@ jobs:
           - recipe: cpp-check
             lock: services/cpp23-uwebsockets/MODULE.bazel.lock
             cache: ~/.cache/bazel
+          - recipe: blood-check
+            lock: services/blood-vein/package.lock
+            cache: ~/.cache/blood
     steps:
       - name: Checkout
         uses: actions/checkout@v4

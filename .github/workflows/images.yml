@@ -26,6 +26,7 @@ on:
       - "services/ocaml-oxcaml-epoll/**"
       - "services/ocaml-epoll/**"
       - "services/ocaml-websocket-async/**"
+      - "services/blood-vein/**"
       - "versions.lock.toml"
   push:
     branches: ["main"]
@@ -54,6 +55,7 @@ on:
       - "services/ocaml-oxcaml-epoll/**"
       - "services/ocaml-epoll/**"
       - "services/ocaml-websocket-async/**"
+      - "services/blood-vein/**"
       - "versions.lock.toml"
   workflow_dispatch:
     inputs:
@@ -79,6 +81,7 @@ on:
           - ocaml-oxcaml-epoll
           - ocaml-epoll
           - ocaml-websocket-async
+          - blood-vein
           - loadgen
 
 permissions:
@@ -175,6 +178,9 @@ jobs:
             build_args: |
               OPAM_BASE_IMAGE=ocaml/opam:debian-12-ocaml-5.4@sha256:32b5cf76c63c12391c01c177a03a3ea8dbc1b53272e64da36e8493d7a09d7530
               DEBIAN_RUNTIME_IMAGE=debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
+          - image: blood-vein
+            dockerfile: docker/blood.Dockerfile
+            build_args: ""
           - image: loadgen
             dockerfile: docker/loadgen-rust.Dockerfile
             build_args: ""
