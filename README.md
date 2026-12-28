@@ -8,19 +8,25 @@ I did read the code (mostly), but I tried to stay out of the way and let the age
 
 ## How it works
 
-We swap out the **WebSocket server** in the middle for each implementation below. After each run, [`stt-eval`](loadgen/rust/src/bin/stt-eval.rs) checks for lost audio, incorrect transcripts and [SLO violations](docs/METHODOLOGY.md#the-slo-what-passing-means).
+We swap out the **WebSocket server** in the middle for each implementation below. After each run, [`stt-eval`](loadgen/rust/src/bin/stt-eval.rs) checks for lost audio, incorrect transcripts and [SLO violations](docs/METHODOLOGY.md#the-slo-what-passing-means) and validates the run.
 
 ```mermaid
 flowchart LR
-    clients[Simulated clients] -->|Audio every 20 ms| server["`WebSocket server
+    clients[Simulated clients] -->|Binary audio every 20 ms| server["`WebSocket server
     (under test)`"]
     server -->|One batch per second| inference[Simulated speech-to-text inference server]
-    inference -->|Transcript| server
-    server -->|Partial transcript| clients
+    inference -->|JSON response| server
+    server -->|Partial transcript as JSON| clients
     style server fill:#dbeafe,stroke:#2563eb,stroke-width:3px,color:#0f172a
 ```
 
-How many concurrent clients can we serve before we violate our SLO?
+For some sense of scale, @ 10K concurrent WebSocket connections we're receiving 500K audio frames per second. At 640 bytes per frame, that's **320 MB/s** in and **320 MB/s** out to the inference server.
+
+Every second we also have ~10K JSON responses to parse and ~10K partial transcripts to serialize.
+
+On one vCPU that leaves us just **2 microseconds of CPU time per frame** on average.
+
+So, how many concurrent clients can we serve before we violate our SLO?
 
 ![Bars show concurrent streams on 1 vCPU, colored by how each server handles a session. Dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled 11,400 streams on 1 vCPU. OCaml 5.4.1 and OxCaml 5.2.0+ox shared a custom epoll loop and handled 9,700 and 9,600 streams respectively. C++23 with uWebSockets handled 8,700.](docs/capacity-by-vcpu.png)
 
@@ -28,13 +34,13 @@ How many concurrent clients can we serve before we violate our SLO?
 
 ![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and 11,400 in 948 lines with mio.](docs/loc-vs-capacity.png)
 
-We compiled the top six ahead of time. **Half of them have a garbage collector.** And there's TypeScript?!, neck and neck with OCaml + Async and Go!
-
 ## How I'd read these charts
 
-This is what I got out of the agents in late 2026. How much of that is the language and how much is the agents' ability to use it? Well I will leave it up to the reader to tease that apart ;-).
+No surprise here that the concurrency model matters. And at least for this workload, it seems to matter *a lot*.
 
-FYI: I'm suspicious of that C++ number. A good C++ engineer could probably squeeze more perf out of it.*
+This is what I got out of the agents in late 2026. How much of that is the language, the runtime, the choice of libraries or the agents' ability to use them? Well, I'll leave it up to the reader to tease that apart ;-)
+
+FYI, I'm suspicious of that C++ number. I suspect a strong, human, C++ engineer could probably squeeze more out of it, at least for now.
 
 ## Should we rewrite our OCaml server in Rust?
 
