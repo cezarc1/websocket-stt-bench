@@ -1,6 +1,6 @@
 # Blood + Vein: benchmark notes
 
-An agent-written poll loop in Blood 0.0.25, with Vein for WebSockets. How servers are measured is in [docs/METHODOLOGY.md](../../docs/METHODOLOGY.md). These numbers aren't in [docs/RESULTS.md](../../docs/RESULTS.md) yet.
+An agent-written poll loop in Blood 0.0.25, with Vein for WebSockets. How servers are measured is in [docs/METHODOLOGY.md](../../docs/METHODOLOGY.md). Every server's numbers are in [docs/RESULTS.md](../../docs/RESULTS.md).
 
 ## Current result
 
@@ -16,6 +16,13 @@ Measured 2026-12-28 on one pinned k3s node (i9-13900F) with harness v2, image `b
 - At 2 vCPU every attempt from 13,400 up was invalid for send lag. The 14,700 attempts were inside every latency gate (newest p50 / p95 about 140 / 178 ms), but they don't count. This says nothing about how well Blood scales to a second CPU.
 - Both CPUs were fully used at 12,800 and above. Two loops wake more often and handle less each time, so a full CPU isn't the same as a server at its limit.
 - Past its limit on 1 vCPU the server doesn't degrade, it dies. Each client may buffer 500 frames. At 13,100 clients that adds up to 4.2 GB, about the pod's whole 4 GiB, so the per-client cap can't prevent running out of memory.
+
+## What isn't tested
+
+- Runs longer than the usual attempt, which measures for 45 seconds after a ramp. A slow leak wouldn't show.
+- Clients that stop reading their replies.
+- Losing the model server under load. We only checked it with a single session.
+- `WORKER_THREADS` above 1 in the in-cluster conformance run. Two loops passed conformance locally on Linux.
 
 Result files: `results/homelab/v2/blood-*` (not tracked).
 

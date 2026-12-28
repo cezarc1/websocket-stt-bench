@@ -85,6 +85,18 @@ Rattle is a language close to Rust whose compiler checks proofs about the progra
 
 [What each proof says and leaves out](../services/rattle/BENCHMARK.md#what-is-proved)
 
+## Blood: a new language, and what its compiler didn't catch
+
+[Blood](../services/blood-vein) is a young compiled language with ownership and declared effects. Its first server passed conformance and held 1,650 streams on 1 vCPU. The tuned one holds 13,000.
+
+- **Past its limit it runs out of memory and dies.** At 13,200 clients and above, every 1 vCPU attempt ended that way. Each client may buffer ten seconds of audio, and at 13,100 clients that adds up to the pod's whole 4 GiB.
+- **It isn't meaningfully ahead of or behind Rust on `mio`.** The two are within a few percent, and both are near the load generator's limit.
+- **It got more tuning than most.** Like both Rust servers, it was profiled and reworked. Most of the others only had the code review.
+- **The compiler caught local mistakes, not capacity bugs.** It stopped ignored errors and writes to copies. It couldn't see a peer's stream limit, an unfair scan order or parsing that slows down as a backlog grows. Conformance passed with all of them.
+- **Not tested:** long runs, clients that stop reading, and losing the model server under load.
+
+[The runs, and how the number moved](../services/blood-vein/BENCHMARK.md)
+
 ## Does the 1 → 2 vCPU step predict 4 vCPU?
 
 ![Sessions at 1, 2 and 4 vCPU against the Amdahl curve through the first two points](scaling-to-4-vcpu.png)
@@ -116,6 +128,7 @@ Counted by [`scripts/loc_count.py`](../scripts/loc_count.py), run on the current
 
 | Server | Lines counted | All production lines | Files |
 |---|---:|---:|---:|
+| Blood 0.0.25 / Vein | 575 | 660 | 7 |
 | Python 3.15.2 / FastAPI | 597 | 597 | 11 |
 | Rust 1.95.0 / Axum + Tokio | 617 | 617 | 6 |
 | Elixir 1.19.5 / Phoenix | 801 | 801 | 18 |
