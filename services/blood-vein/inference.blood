@@ -1,0 +1,117 @@
+namespace gateway
+
+const MODEL_TOKEN: u64 = 1
+const MODEL_TIMEOUT_MS: u64 = 5000
+
+struct Job {
+    client: u64,
+    deadline: u64,
+    batch: Batch,
+}
+
+struct Reply {
+    client: u64,
+    json: Option<str> = .None,
+}
+
+// Stream IDs are scoped to this connection. A new connection always gets
+// an empty job table. Client IDs are never reused, even after fd reuse.
+struct Model {
+    socket: Socket,
+    h2: http.H2Conn,
+    connecting: bool,
+    deadline: u64,
+    jobs: Map<u32, Job> = Map.new(),
+}
+
+fn dial(mut poll: std.sys.Poller, cfg: Config, now: u64) -> Option<Model>
+    needs { std.sys.Poll, std.sys.Net } {
+    let attempt = std.sys.Net.connect_start(cfg.address) ?? return .None
+    let connecting = false
+    let fd = match move attempt {
+        .Connected { fd } => move fd,
+        .InProgress { fd } => { connecting = true; move fd },
+    }
+    let .Some(socket) = register(mut poll, move fd, MODEL_TOKEN) else { return .None }
+    if !socket.interest(mut poll, true) {
+        socket.close(mut poll)
+        return .None
+    }
+    let h2 = http.H2Conn.open(.Client, http.H2Config { max_body: 65536, max_send_body: MAX_PCM }, mut socket.tx)
+    .Some(Model { socket, h2, connecting, deadline: now + MODEL_TIMEOUT_MS })
+}
+
+fn Model.submit(mut m: Model, cfg: Config, client: u64, move batch: Batch, now: u64) -> bool {
+    if m.connecting || m.socket.tx.len() > 8_388_608 { return false }
+    let req = http.H2Message.request(.Post, cfg.url) ?? return false
+    req.headers.push(http.H2Field.new("x-cpu-passes", "${cfg.passes}"))
+    req.headers.push(http.H2Field.new("content-type", "application/octet-stream"))
+    req.body = std.mem.replace(mut batch.pcm, [])
+    let stream = m.h2.request(move req, mut m.socket.tx) ?? return false
+    m.jobs.insert(stream, Job { client, deadline: now + MODEL_TIMEOUT_MS, batch })
+    true
+}
+
+priv fn Model.finish(mut m: Model, stream: u32, message: http.H2Message, cfg: Config, mut replies: Vec<Reply>) {
+    let .Some(job) = m.jobs.remove(stream) else { return }
+    let status = http.h2_text(message.headers, ":status") ?? ""
+    let json: Option<str> = if status == "200" {
+        partial(job.batch, message.body.view_of(), cfg.passes, cfg.delay)
+    } else { .None }
+    replies.push(Reply { client: job.client, json })
+}
+
+fn Model.receive(mut m: Model, data: [u8], cfg: Config, mut replies: Vec<Reply>) -> bool {
+    let at: u64 = 0
+    while at < data.len {
+        let result = m.h2.receive(data, mut at, mut m.socket.tx) ?? return false
+        let .Some(event) = result else { break }
+        match move event {
+            .Message { stream, message } => m.finish(stream, message, cfg, mut replies),
+            .Reset { stream, .. } => {
+                if m.jobs.remove(stream) is .Some(job) { replies.push(Reply { client: job.client }) }
+            },
+            .GoAway { .. } => return false,
+            .Informational { .. } => {},
+        }
+    }
+    true
+}
+
+fn Model.ready(mut m: Model, ev: std.sys.PollEvent, cfg: Config, mut replies: Vec<Reply>) -> bool
+    needs { std.sys.Net } {
+    if ev.error { return false }
+    if m.connecting {
+        if !m.socket.connected() { return false }
+        m.connecting = false
+    }
+    if ev.readable {
+        let data = std.bytes.Bytes.new()
+        for _ in 0..16 {
+            let .Some(n) = m.socket.read(mut data) else { return false }
+            if n == 0 { break }
+            if !m.receive(data.view_of(), cfg, mut replies) { return false }
+            data.clear()
+        }
+    }
+    !ev.hangup
+}
+
+fn Model.expire(mut m: Model, clients: Map<u64, Client>, now: u64, mut replies: Vec<Reply>) {
+    for stream in m.jobs.keys() {
+        let .Some(job) = m.jobs.get_view(stream) else { continue }
+        let id = job.client
+        if clients.contains(id) && now < job.deadline { continue }
+        let _ = m.jobs.remove(stream)
+        m.h2.cancel(stream, mut m.socket.tx)
+        replies.push(Reply { client: id })
+    }
+}
+
+fn Model.shutdown(move m: Model, mut poll: std.sys.Poller, mut replies: Vec<Reply>)
+    needs { std.sys.Net, std.sys.Poll } {
+    for stream in m.jobs.keys() {
+        if m.jobs.remove(stream) is .Some(job) { replies.push(Reply { client: job.client }) }
+    }
+    m.socket.close(mut poll)
+}

@@ -1,0 +1,39 @@
+namespace gateway
+
+test "a split upgrade can end in masked, fragmented audio and a ping" {
+    let c = new_client(Socket { raw: -1, id: 7 }, 0, 0)
+    c.feed(b"GET /ws/stt HTTP/1.1\r\nHost: localhost\r\nUpgrade: web", 1, 1000)
+    assert !c.upgraded && !c.closing
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("socket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    let mask: Option<[u8; 4]> = .Some([1u8, 2u8, 3u8, 4u8])
+    let half: [u8; 320] = [4u8; 320]
+    http.ws_encode_frame_into(mut buf, true, 1, b"{\"type\":\"start\"}", mask)
+    http.ws_encode_frame_into(mut buf, false, 2, half, mask)
+    http.ws_encode_frame_into(mut buf, true, 9, b"hello", mask)
+    c.feed(buf.view_of(), 2, 1000)
+    assert c.upgraded && c.audio.started && c.audio.pending.len() == 0
+    let pong = c.ws.next_outbound(0)
+    let .Frame { frame, .. } = http.ws_decode_frame(pong.view_of(), 125) else { assert false; return }
+    assert frame.opcode == 10 && frame.payload.view_of() == b"hello"
+    let tail = http.ws_encode_frame(true, 0, half, mask)
+    c.feed(tail.view_of(), 3, 1000)
+    assert !c.closing && c.audio.pending.len() == FRAME_BYTES
+}
+
+test "a stalled model cannot cause unbounded buffering" {
+    let s = Session { started: true, busy: true }
+    let pcm: [u8; 640] = [0u8; 640]
+    for _ in 0..500 { assert s.accept(.Binary, pcm, 1, 0) == 0 }
+    assert s.accept(.Binary, pcm, 2, 0) == 1013
+    assert s.pending.len() == MAX_PCM
+}
+
+test "a late wakeup preserves the phase and skips missed intervals" {
+    let s = Session {}
+    assert s.accept(.Text, b"{\"type\":\"start\"}", 0, 370) == 0
+    assert s.due(1369, 1000) is .None
+    assert s.next_flush == 1370
+    assert s.due(4100, 1000) is .None
+    assert s.next_flush == 4370 && !s.busy
+}

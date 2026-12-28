@@ -1,0 +1,90 @@
+namespace gateway
+
+// Map values must be discardable, so they can't hold a linear std.os.Fd.
+// Keep conversions here and return ownership before handling any I/O error.
+struct Socket {
+    raw: i32,
+    id: u64,
+    writable: bool = false,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+fn register(mut poll: std.sys.Poller, move fd: std.os.Fd, id: u64) -> Option<Socket>
+    needs { std.sys.Poll, std.sys.Net } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let raw = std.os.into_raw(move fd)
+    let token = std.sys.Token { raw: id }
+    if (try std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))) is .Err(_) {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        return .None
+    }
+    .Some(Socket { raw, id })
+}
+
+fn Socket.close(move s: Socket, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    // Closing the last descriptor also removes a stale poll registration.
+    match try std.sys.Poll.deregister(mut poll, s.raw) {
+        .Ok(_) | .Err(_) => {},
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(s.raw))
+}
+
+fn Socket.accept(s: Socket) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let listener = std.os.from_raw(s.raw)
+    let res = try std.sys.Net.accept_nonblocking(listener)
+    let _ = std.os.into_raw(move listener)
+    match move res {
+        .Ok(fd) => .Some(move fd),
+        .Err(_) => .None,
+    }
+}
+
+// None is EOF or a terminal error. An empty read means we would block.
+fn Socket.read(s: Socket, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.raw)
+    let res = try std.sys.Net.recv_upto(fd, mut into, 65536)
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(0) => .None,
+        .Ok(n) => .Some(n),
+        .Err(e) => if e.kind is .WouldBlock { .Some(0) } else { .None },
+    }
+}
+
+fn Socket.interest(mut s: Socket, mut poll: std.sys.Poller, write: bool) -> bool needs { std.sys.Poll } {
+    if s.writable == write { return true }
+    let read = std.sys.Interest.of(.Readable)
+    let flags = if write { read.with(.Writable) } else { read }
+    let token = std.sys.Token { raw: s.id }
+    if (try std.sys.Poll.modify(mut poll, s.raw, token, flags)) is .Err(_) { return false }
+    s.writable = write
+    true
+}
+
+fn Socket.connected(s: Socket) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.raw)
+    let res = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    res is .Ok(_)
+}
+
+fn Socket.flush(mut s: Socket, mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while s.tx.len() > 0 {
+        let fd = std.os.from_raw(s.raw)
+        let res = try std.sys.Net.send_from(fd, s.tx, 0)
+        let _ = std.os.into_raw(move fd)
+        match res {
+            .Ok(0) => return false,
+            .Ok(n) => s.tx.consume(n),
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                return false
+            },
+        }
+    }
+    let pending = s.tx.len() > 0
+    s.interest(mut poll, pending)
+}

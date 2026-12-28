@@ -1,0 +1,44 @@
+namespace gateway
+
+struct Config {
+    port: u16,
+    passes: u32,
+    delay: u64,
+    interval: u64,
+    jitter: u64,
+    url: http.Url,
+    address: std.sys.SocketAddr,
+}
+
+fn load_config() -> Option<Config> needs { std.sys.Env, std.sys.Dns } {
+    let port = std.num.parse_u16(std.sys.Env.var("PORT") ?? "9400") ?? return .None
+    let passes = std.num.parse_u32(std.sys.Env.var("CPU_PASSES") ?? "4") ?? return .None
+    let delay = std.num.parse_u64(std.sys.Env.var("MODEL_DELAY_MS") ?? "75") ?? return .None
+    let interval = std.num.parse_u64(std.sys.Env.var("FLUSH_INTERVAL_MS") ?? "1000") ?? return .None
+    let jitter = std.num.parse_u64(std.sys.Env.var("FLUSH_PHASE_JITTER_MS") ?? "0") ?? return .None
+    if port == 0 || passes == 0 || interval == 0 || interval > 10000 || jitter > interval { return .None }
+    let base = std.sys.Env.var("INFERENCE_URL") ?? "http://127.0.0.1:9000"
+    let url = http.parse_url(base) ?? return .None
+    if !(url.scheme is .Http) || url.target != "/" { return .None }
+    url.target = "/infer"
+    let addrs = std.sys.Dns.resolve(url.host) ?? return .None
+    for addr in addrs {
+        if (try std.sys.Ipv4Addr.parse(addr)) is .Ok(ip) {
+            return .Some(Config {
+                port, passes, delay, interval, jitter,
+                address: std.sys.SocketAddr.v4(ip, url.port), url,
+            })
+        }
+    }
+    .None
+}
+
+fn clock_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+fn phase_ms(limit: u64) -> u64 needs { std.sys.Random } {
+    if limit == 0 { return 0 }
+    let bytes = std.sys.Random.bytes(8) ?? return 0
+    std.bytes.load_u64_le(bytes.view_of(), 0) % (limit + 1)
+}

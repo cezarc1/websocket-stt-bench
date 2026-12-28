@@ -1,0 +1,16 @@
+Package {
+    name: "gateway"
+    entry: "gateway.main"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "vein", source: .Git { url: "https://github.com/psnwd/vein.git", rev: "12c8f6581199aa2aaf1a2cea5261956aa5f1bd1f" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["vein", "otel"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

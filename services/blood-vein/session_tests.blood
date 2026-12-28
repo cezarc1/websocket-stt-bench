@@ -1,0 +1,51 @@
+namespace gateway
+
+test "start must be a single-field text message" {
+    assert valid_start(b"{\"type\":\"start\"}")
+    assert !valid_start(b"{\"type\":\"stop\"}")
+    assert !valid_start(b"{\"type\":\"start\",\"extra\":false}")
+    assert !valid_start(b"{\"type\":\"start\",\"type\":\"start\"}")
+    assert !valid_start(b"not-json")
+}
+
+test "a quiet client flushes once and a slow model never gets a second request" {
+    let s = Session {}
+    let pcm: [u8; 640] = [42u8; 640]
+    assert s.accept(.Binary, pcm, 1, 0) == 1002
+    assert s.accept(.Text, b"{\"type\":\"start\"}", 10, 0) == 0
+    assert s.accept(.Binary, pcm, 11, 0) == 0
+    assert s.due(1009, 1000) is .None
+    let .Some(first) = s.due(1012, 1000) else { assert false; return }
+    assert first.oldest == 1 && first.newest == 1 && first.late_ms == 2
+    assert s.accept(.Binary, pcm, 1020, 0) == 0
+    assert s.due(2010, 1000) is .None
+    assert s.accept(.Binary, pcm, 2040, 0) == 0
+    assert s.pending.len() == 1280
+    s.busy = false
+    assert s.due(3009, 1000) is .None
+    let .Some(next) = s.due(3010, 1000) else { assert false; return }
+    assert next.oldest == 2 && next.newest == 3 && next.pcm.len() == 1280
+}
+
+test "bad audio sizes and text after start have distinct close codes" {
+    let s = Session {}
+    assert s.accept(.Text, b"{\"type\":\"start\"}", 0, 0) == 0
+    let buf: Vec<u8> = Vec.with_capacity(65536)
+    for _ in 0..65536 { buf.push(0u8) }
+    for n in [0u64, 10u64, 639u64, 641u64, 8193u64, 65536u64] {
+        assert s.accept(.Binary, buf.view_range(0, n), 1, 0) == 1003
+    }
+    assert s.due(1000, 1000) is .None
+    assert s.accept(.Text, b"{\"type\":\"start\"}", 1001, 0) == 1002
+}
+
+test "validate the model envelope and preserve its values" {
+    let batch = Batch { oldest: 5, newest: 5, late_ms: 4, pcm: [] }
+    let reply = b"{\"rms\":22.25,\"zero_crossings\":9,\"checksum\":3712345678,\"samples\":1280,\"transcript\":\"quick\",\"audio_bytes\":640}"
+    let .Some(json) = partial(batch, reply, 4, 75) else { assert false; return }
+    let msg = std.json.decode<Partial>(json)?
+    assert msg.kind == "partial" && msg.frames == 1 && msg.oldest_frame_seq == 5
+    assert msg.checksum == 3712345678 && msg.transcript == "quick" && msg.flush_lateness_ms == 4.0
+    assert partial(batch, b"{\"rms\":22.25,\"zero_crossings\":9,\"checksum\":4,\"samples\":1280,\"transcript\":\"x\",\"audio_bytes\":640,\"oops\":true}", 4, 75) is .None
+    assert partial(batch, b"{\"rms\":0,\"zero_crossings\":0,\"checksum\":0,\"samples\":1280,\"transcript\":\"x\",\"audio_bytes\":1280}", 4, 75) is .None
+}

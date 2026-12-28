@@ -1,0 +1,114 @@
+namespace gateway
+
+struct Client {
+    socket: Socket,
+    ws: vein.ws.Connection,
+    audio: Session = Session {},
+    upgraded: bool = false,
+    closing: bool = false,
+    head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    deadline: u64,
+    phase: u64,
+}
+
+fn new_client(move socket: Socket, now: u64, phase: u64) -> Client {
+    // Let the gateway see oversized messages in the conformance suite.
+    // A 640-byte WebSocket limit would cause an early 1009 instead of 1003.
+    let config = vein.ws.ConnectionConfig { max_message: 65536, ping_interval_ms: 0 }
+    let ws = vein.ws.Connection.new(socket.id, config, now)
+    Client { socket, ws, phase, deadline: now + 5000 }
+}
+
+fn Client.stop(mut c: Client, code: u16, now: u64) {
+    if c.closing { return }
+    if c.upgraded { let _ = c.ws.close(code, "", now) }
+    c.mark_closing(now)
+}
+
+priv fn Client.mark_closing(mut c: Client, now: u64) {
+    c.closing = true
+    c.deadline = now + 500
+}
+
+priv fn Client.http_reply(mut c: Client, text: str, now: u64) {
+    c.socket.tx.push_str(text)
+    c.stop(1000, now)
+}
+
+priv fn Client.upgrade(mut c: Client, now: u64) {
+    match vein.ws.parse_upgrade_head(c.head.view_of()) {
+        .Incomplete => {},
+        .Error { error } => c.http_reply(vein.ws.handshake_error_response(error), now),
+        .Complete { request, consumed } => {
+            if request.method == "GET" && request.target == "/health" {
+                c.http_reply("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", now)
+                return
+            }
+            if request.target != "/ws/stt" {
+                c.http_reply("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", now)
+                return
+            }
+            match vein.ws.validate_upgrade(request, vein.ws.HandshakeConfig {}) {
+                .Ok(h) => {
+                    c.socket.tx.push_str(vein.ws.build_upgrade_response(h))
+                    c.head.consume(consumed)
+                    c.upgraded = true
+                },
+                .Err(error) => c.http_reply(vein.ws.handshake_error_response(error), now),
+            }
+        },
+    }
+}
+
+fn Client.feed(mut c: Client, data: [u8], now: u64, interval: u64) {
+    if c.closing { return }
+    if !c.upgraded {
+        c.head.push_bytes(data)
+        c.upgrade(now)
+        if !c.upgraded { return }
+        // Some clients coalesce the first frame with the upgrade request.
+        let tail = std.mem.replace(mut c.head, std.bytes.Bytes.new())
+        c.frames(tail.view_of(), now, interval)
+    } else {
+        c.frames(data, now, interval)
+    }
+}
+
+priv fn Client.frames(mut c: Client, data: [u8], now: u64, interval: u64) {
+    let events = c.ws.feed_rx(data, now)
+    for event in move events {
+        match event {
+            .Message { message } => {
+                let code = c.audio.accept(message.opcode, message.payload.view_of(), now, c.phase, interval)
+                if code != 0 { c.stop(code, now); return }
+            },
+            .Close { .. } | .Closed { .. } | .Error { .. } => {
+                // Vein already queued the close response.
+                c.mark_closing(now)
+                return
+            },
+            _ => {},
+        }
+    }
+}
+
+fn Client.read(mut c: Client, now: u64, interval: u64) -> bool needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..16 {
+        let .Some(n) = c.socket.read(mut buf) else { return false }
+        if n == 0 { break }
+        c.feed(buf.view_of(), now, interval)
+        if c.closing { break }
+        buf.clear()
+    }
+    true
+}
+
+fn Client.flush(mut c: Client, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if c.upgraded {
+        let pending = c.ws.next_outbound(0)
+        c.socket.tx.push_bytes(pending.view_of())
+    }
+    if c.socket.tx.len() > 262144 || !c.socket.flush(mut poll) { return false }
+    !c.closing || c.socket.tx.len() > 0
+}

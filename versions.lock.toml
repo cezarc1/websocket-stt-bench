@@ -20,6 +20,12 @@ sbt = "1.12.11"
 # repo's `.bazelversion` file (currently 9.1.0 — see [cpp] below).
 bazelisk = "1.29.0"
 
+[blood]
+version = "0.0.25"
+macos_arm64 = "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+linux_arm64 = "68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"
+linux_x86_64 = "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+
 # CPython 3.15.2t / 3.15.2 FastAPI gateway (images python-fastapi-ft315 /
 # python-fastapi-gil315). Container-only: the interpreter comes from the pinned
 # manylinux image (each manylinux release ships only the newest patch of each

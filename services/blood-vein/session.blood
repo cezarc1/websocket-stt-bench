@@ -1,0 +1,51 @@
+namespace gateway
+
+const FRAME_BYTES: u64 = 640
+// Cap queued audio at ten seconds even when the simulator stops responding.
+const MAX_PCM: u64 = 500 * FRAME_BYTES
+
+struct Session {
+    started: bool = false,
+    busy: bool = false,
+    next_flush: u64 = 0,
+    next_seq: u64 = 1,
+    pending: Vec<u8> = [],
+}
+
+struct Batch {
+    oldest: u64,
+    newest: u64,
+    late_ms: u64,
+    pcm: Vec<u8>,
+}
+
+// Return a WebSocket close code on invalid input. No state is shared across sessions.
+fn Session.accept(mut s: Session, opcode: vein.ws.Opcode, data: [u8], now: u64, phase: u64, interval: u64 = 1000) -> u16 {
+    if !s.started {
+        if !(opcode is .Text) || !valid_start(data) { return 1002 }
+        s.started = true
+        s.next_flush = now + interval + phase
+        return 0
+    }
+    if !(opcode is .Binary) { return 1002 }
+    if data.len != FRAME_BYTES { return 1003 }
+    if s.pending.len() >= MAX_PCM { return 1013 }
+    s.pending.push_bytes(data)
+    0
+}
+
+// Advance the original schedule even if this tick is empty or busy. Never
+// queue a catch-up burst. Audio received during inference stays in pending.
+fn Session.due(mut s: Session, now: u64, interval: u64) -> Option<Batch> {
+    if !s.started || now < s.next_flush { return .None }
+    let late = now - s.next_flush
+    s.next_flush = now + interval - late % interval
+    if s.busy || s.pending.len() == 0 { return .None }
+    s.busy = true
+    let oldest = s.next_seq
+    s.next_seq += s.pending.len() / FRAME_BYTES
+    .Some(Batch {
+        oldest, newest: s.next_seq - 1, late_ms: late,
+        pcm: std.mem.replace(mut s.pending, []),
+    })
+}

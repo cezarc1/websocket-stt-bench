@@ -1,0 +1,149 @@
+namespace gateway
+
+const LISTENER: u64 = 0
+
+struct Server {
+    poll: std.sys.Poller,
+    listener: Socket,
+    clients: Map<u64, Client> = Map.new(),
+    next_id: u64 = 2,
+    cfg: Config,
+}
+
+fn Server.accept_ready(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for _ in 0..64 {
+        let .Some(fd) = s.listener.accept() else { break }
+        let id = s.next_id
+        s.next_id += 1
+        let .Some(socket) = register(mut s.poll, move fd, id) else { continue }
+        let client = new_client(move socket, now, phase_ms(s.cfg.jitter))
+        s.clients.insert(id, move client)
+    }
+}
+
+fn Server.keep(mut s: Server, move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    if c.flush(mut s.poll) {
+        let id = c.socket.id
+        s.clients.insert(id, move c)
+    } else {
+        c.socket.close(mut s.poll)
+    }
+}
+
+fn Server.client_ready(mut s: Server, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = s.clients.remove(ev.token.raw) else { return }
+    if ev.error || (ev.readable && !c.read(now, s.cfg.interval)) || ev.hangup {
+        c.socket.close(mut s.poll)
+        return
+    }
+    s.keep(move c)
+}
+
+fn Server.deliver(mut s: Server, move replies: Vec<Reply>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for reply in move replies {
+        let .Some(c) = s.clients.remove(reply.client) else { continue }
+        c.audio.busy = false
+        if !c.closing {
+            match reply.json {
+                .Some(json) => {
+                    if !(c.ws.send_text(json, now) is .Enqueued) { c.stop(1013, now) }
+                },
+                .None => c.stop(1011, now),
+            }
+        }
+        s.keep(move c)
+    }
+}
+
+// The poll timeout is independent of frame arrivals. Monotonic deadlines
+// keep each connection on its own schedule even after a missed tick.
+fn Server.tick(mut s: Server, mut upstream: Option<Model>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for id in s.clients.keys() {
+        let .Some(current) = s.clients.get_view(id) else { continue }
+        let waiting = current.closing || !current.audio.started
+        let deadline = if waiting { current.deadline } else { current.audio.next_flush }
+        if now < deadline { continue }
+        let .Some(c) = s.clients.remove(id) else { continue }
+        if waiting {
+            c.socket.close(mut s.poll)
+            continue
+        }
+        if c.audio.due(now, s.cfg.interval) is .Some(batch) {
+            let ok = if upstream.take() is .Some(m) {
+                let sent = m.submit(s.cfg, id, move batch, now)
+                upstream = .Some(move m)
+                sent
+            } else { false }
+            if !ok { c.stop(1013, now) }
+        }
+        s.keep(move c)
+    }
+}
+
+fn Server.run(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let upstream: Option<Model> = .None
+    let retry_ms: u64 = 0
+    let tick_ms: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let start = clock_ms()
+        if upstream is .None && start >= retry_ms {
+            upstream = dial(mut s.poll, s.cfg, start)
+            retry_ms = start + 1000
+        }
+        let wait = if tick_ms > start { tick_ms - start } else { 0u64 }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut s.poll, mut events, .Some(wait * 1_000_000))?
+        let now = clock_ms()
+        let replies: Vec<Reply> = []
+        let healthy = true
+        for ev in events {
+            if ev.token.raw == LISTENER {
+                s.accept_ready(now)
+            } else if ev.token.raw == MODEL_TOKEN {
+                if healthy && upstream.take() is .Some(m) {
+                    healthy = m.ready(ev, s.cfg, mut replies)
+                    upstream = .Some(move m)
+                }
+            } else {
+                s.client_ready(ev, now)
+            }
+        }
+        let ticking = now >= tick_ms
+        if ticking {
+            s.tick(mut upstream, now)
+            tick_ms = now + 10
+        }
+        if upstream.take() is .Some(m) {
+            if ticking { m.expire(s.clients, now, mut replies) }
+            if healthy {
+                healthy = if m.connecting { now < m.deadline } else { m.socket.flush(mut s.poll) }
+            }
+            if healthy {
+                upstream = .Some(move m)
+            } else {
+                std.sys.Stdio.eprintln("Inference connection lost. Reconnecting.")
+                m.shutdown(mut s.poll, mut replies)
+                retry_ms = now + 1000
+            }
+        }
+        s.deliver(move replies, now)
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let .Some(cfg) = load_config() else {
+            std.sys.Stdio.eprintln("Invalid gateway settings or unresolvable INFERENCE_URL")
+            return 2
+        }
+        let poll = std.sys.Poll.open()?
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(cfg.port), std.sys.ListenOptions {})?
+        let .Some(listener) = register(mut poll, move fd, LISTENER) else { return 1 }
+        std.sys.Stdio.eprintln("Blood gateway listening on ${cfg.port}")
+        let server = Server { poll, listener, cfg }
+        server.run()?
+        0
+    }
+}

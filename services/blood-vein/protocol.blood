@@ -1,0 +1,52 @@
+namespace gateway
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Start { @std.Json(rename: "type") kind: str }
+
+fn valid_start(data: [u8]) -> bool {
+    try { std.json.decode_bytes<Start>(data)?.kind == "start" } catch { std.json.Bad { .. } => false }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Inference {
+    rms: f64,
+    zero_crossings: u64,
+    checksum: u32,
+    samples: u64,
+    transcript: str,
+    audio_bytes: u64,
+}
+
+@derive(std.Json)
+struct Partial {
+    @std.Json(rename: "type") kind: str,
+    oldest_frame_seq: u64,
+    newest_frame_seq: u64,
+    frames: u64,
+    rms: f64,
+    zero_crossings: u64,
+    checksum: u32,
+    samples: u64,
+    transcript: str,
+    audio_bytes: u64,
+    cpu_passes: u32,
+    model_delay_ms: u64,
+    flush_lateness_ms: f64,
+    inflight_model_jobs: u64,
+}
+
+fn partial(batch: Batch, data: [u8], passes: u32, delay: u64) -> Option<str> {
+    let model = std.json.decode_bytes<Inference>(data) ?? return .None
+    let frames = batch.newest - batch.oldest + 1
+    if model.audio_bytes != frames * FRAME_BYTES || model.transcript.len == 0 ||
+        !std.f64.is_finite(model.rms) || model.samples == 0 { return .None }
+    .Some(std.json.encode(Partial {
+        kind: "partial", oldest_frame_seq: batch.oldest, newest_frame_seq: batch.newest, frames,
+        rms: model.rms, zero_crossings: model.zero_crossings, checksum: model.checksum,
+        samples: model.samples, transcript: model.transcript, audio_bytes: model.audio_bytes,
+        cpu_passes: passes, model_delay_ms: delay, flush_lateness_ms: batch.late_ms.to_f64(),
+        inflight_model_jobs: 1,
+    }))
+}

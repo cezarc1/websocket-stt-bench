@@ -4,6 +4,7 @@ default:
     @just --list
 
 doctor:
+    bash scripts/ensure-blood.sh
     bash scripts/ensure-uv.sh
     bash scripts/ensure-bun.sh
     bash scripts/ensure-go.sh
@@ -293,7 +294,24 @@ ocaml-websocket-async-test: ensure-stock-ocaml-switch
 ocaml-websocket-async-fmt: ensure-stock-ocaml-switch
     cd services/ocaml-websocket-async && stock_switch="${OCAML_STOCK_SWITCH:-$(awk -F\" '/opam_switch =/{print $2; exit}' ../../versions.lock.toml)}"; opam exec --switch "$stock_switch" -- dune build @fmt --auto-promote --root .
 
-check: doctor python-check analysis-check ts-check go-check elixir-check rust-check java-check scala-check cpp-check ocaml-check ocaml-websocket-async-check
+ensure-blood:
+    bash scripts/ensure-blood.sh
+    cd services/blood-vein && ../../.tools/bin/blood pkg fetch
+
+blood-check: ensure-blood
+    cd services/blood-vein && ../../.tools/bin/blood check --frozen
+    cd services/blood-vein && ../../.tools/bin/blood lint --frozen
+    cd services/blood-vein && ../../.tools/bin/blood test --frozen --engine native
+
+blood-build: ensure-blood
+    mkdir -p target/debug
+    cd services/blood-vein && ../../.tools/bin/blood build --dev --frozen -o ../../target/debug/stt-blood
+
+blood-conformance: blood-build ensure-bun
+    cargo build --locked -p stt-inference-server -p stt-loadgen --bin stt-inference-server --bin stt-conformance
+    python3 -B scripts/blood-conformance.py
+
+check: doctor blood-check python-check analysis-check ts-check go-check elixir-check rust-check java-check scala-check cpp-check ocaml-check ocaml-websocket-async-check
 
 bench-ladder service_name service_url:
     # Build the loadgen with full release optimization ONCE up front. Running
@@ -337,6 +355,7 @@ conformance: compose-build
     cleanup() { docker compose --profile single --profile loadgen down; }; \
     trap cleanup EXIT; \
     docker compose --profile single up -d --no-build \
+      blood-vein-single \
       rust-axum-single \
       rust-sync-single \
       elixir-phoenix-single \
@@ -354,6 +373,7 @@ conformance: compose-build
     docker compose --profile loadgen run --rm --no-deps \
       --entrypoint /usr/local/bin/stt-conformance \
       loadgen \
+      --service blood-vein-single=ws://blood-vein-single:9400/ws/stt \
       --service rust-axum-single=ws://rust-axum-single:3000/ws/stt \
       --service rust-sync-single=ws://rust-sync-single:10000/ws/stt \
       --service elixir-phoenix-single=ws://elixir-phoenix-single:4000/ws/stt \

@@ -138,6 +138,18 @@ x-elixir-env: &elixir-env
   PORT: "4000"
   INFERENCE_URL: "http://inference-server:9000"
 
+x-blood-build: &blood-build
+  context: .
+  dockerfile: docker/blood.Dockerfile
+
+x-blood-env: &blood-env
+  PORT: "9400"
+  CPU_PASSES: "4"
+  MODEL_DELAY_MS: "75"
+  FLUSH_INTERVAL_MS: "1000"
+  FLUSH_PHASE_JITTER_MS: "1000"
+  INFERENCE_URL: "http://inference-server:9000"
+
 x-rust-env: &rust-env
   CPU_PASSES: "4"
   MODEL_DELAY_MS: "75"
@@ -404,6 +416,24 @@ services:
       WORKER_THREADS: "4"
     ports:
       - "4001:4000"
+
+  blood-vein-single:
+    <<: *app-single
+    profiles: ["single"]
+    build: *blood-build
+    depends_on: *needs-inference
+    environment: *blood-env
+    ports:
+      - "9401:9400"
+
+  blood-vein-multi:
+    <<: *app-multi
+    profiles: ["multi"]
+    build: *blood-build
+    depends_on: *needs-inference
+    environment: *blood-env
+    ports:
+      - "9401:9400"
 
   rust-axum-single:
     <<: *app-single
