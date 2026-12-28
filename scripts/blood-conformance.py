@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from bench import local_attempt
 
 
-def run(delay, *, slow_model=False):
+def run(delay, script=None):
     binaries = Path("target/debug")
     cfg = SimpleNamespace(
         bin_dir=binaries,
@@ -36,10 +36,10 @@ def run(delay, *, slow_model=False):
                 f"http://127.0.0.1:{stack.gateway_port}/health"
             ):
                 raise RuntimeError("Blood health check failed")
-            if slow_model:
+            if script:
                 command = [
                     ".tools/bin/bun",
-                    "services/blood-vein/tests/slow-model.mjs",
+                    f"services/blood-vein/tests/{script}",
                     stack.ws_url,
                     stack.admin_url,
                 ]
@@ -49,7 +49,7 @@ def run(delay, *, slow_model=False):
                     "--service",
                     f"blood-vein={stack.ws_url}",
                 ]
-            subprocess.run(command, check=True, timeout=15 if slow_model else 90)
+            subprocess.run(command, check=True, timeout=60 if script else 90)
         except Exception:
             for name in ("gateway.log", "inference.log"):
                 print(local_attempt.tail(Path(scratch) / name), file=sys.stderr)
@@ -60,4 +60,5 @@ def run(delay, *, slow_model=False):
 
 if __name__ == "__main__":
     run(75)
-    run(1500, slow_model=True)
+    run(1500, "slow-model.mjs")
+    run(1500, "adversarial.mjs")

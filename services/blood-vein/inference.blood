@@ -1,7 +1,11 @@
 namespace gateway
 
-const MODEL_TOKEN: u64 = 1
 const MODEL_TIMEOUT_MS: u64 = 5000
+const REDIAL_MS: u64 = 1000
+// RFC 9113 6.5.2 tells peers not to allow fewer than 100, and Blood's client
+// doesn't expose the peer's real limit. Past it a request is refused and its
+// audio is lost, so stay under it and use more connections instead.
+const MAX_STREAMS: u64 = 100
 
 struct Job {
     client: u64,
@@ -14,35 +18,52 @@ struct Reply {
     json: Option<str> = .None,
 }
 
+@derive(Copy)
+enum Link { Down, Connecting, Open }
+
 // Stream IDs are scoped to this connection. A new connection always gets
 // an empty job table. Client IDs are never reused, even after fd reuse.
 struct Model {
     socket: Socket,
     h2: http.H2Conn,
-    connecting: bool,
-    deadline: u64,
+    link: Link = .Down,
+    // When to dial again if down, or when to give up if connecting.
+    deadline: u64 = 0,
     jobs: Map<u32, Job> = Map.new(),
 }
 
-fn dial(mut poll: std.sys.Poller, cfg: Config, now: u64) -> Option<Model>
-    needs { std.sys.Poll, std.sys.Net } {
-    let attempt = std.sys.Net.connect_start(cfg.address) ?? return .None
-    let connecting = false
+priv const H2: http.H2Config = http.H2Config { max_body: 65536, max_send_body: MAX_PCM }
+
+fn new_model(token: u64) -> Model {
+    let socket = Socket { raw: -1, id: token }
+    let h2 = http.H2Conn.open(.Client, H2, mut socket.tx)
+    Model { socket, h2 }
+}
+
+fn Model.dial(mut m: Model, mut poll: std.sys.Poller, cfg: Config, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    m.deadline = now + REDIAL_MS
+    let attempt = std.sys.Net.connect_start(cfg.address) ?? return
+    let link: Link = .Open
     let fd = match move attempt {
         .Connected { fd } => move fd,
-        .InProgress { fd } => { connecting = true; move fd },
+        .InProgress { fd } => { link = .Connecting; move fd },
     }
-    let .Some(socket) = register(mut poll, move fd, MODEL_TOKEN) else { return .None }
+    let .Some(socket) = register(mut poll, move fd, m.socket.id) else { return }
     if !socket.interest(mut poll, true) {
         socket.close(mut poll)
-        return .None
+        return
     }
-    let h2 = http.H2Conn.open(.Client, http.H2Config { max_body: 65536, max_send_body: MAX_PCM }, mut socket.tx)
-    .Some(Model { socket, h2, connecting, deadline: now + MODEL_TIMEOUT_MS })
+    m.h2 = http.H2Conn.open(.Client, H2, mut socket.tx)
+    m.socket = move socket
+    m.link = link
+    m.deadline = now + MODEL_TIMEOUT_MS
+}
+
+fn Model.has_room(m: Model) -> bool {
+    m.link is .Open && m.jobs.len() < MAX_STREAMS && m.socket.tx.len() <= 8_388_608
 }
 
 fn Model.submit(mut m: Model, cfg: Config, client: u64, move batch: Batch, now: u64) -> bool {
-    if m.connecting || m.socket.tx.len() > 8_388_608 { return false }
     let req = http.H2Message.request(.Post, cfg.url) ?? return false
     req.headers.push(http.H2Field.new("x-cpu-passes", "${cfg.passes}"))
     req.headers.push(http.H2Field.new("content-type", "application/octet-stream"))
@@ -81,9 +102,9 @@ fn Model.receive(mut m: Model, data: [u8], cfg: Config, mut replies: Vec<Reply>)
 fn Model.ready(mut m: Model, ev: std.sys.PollEvent, cfg: Config, mut replies: Vec<Reply>) -> bool
     needs { std.sys.Net } {
     if ev.error { return false }
-    if m.connecting {
+    if m.link is .Connecting {
         if !m.socket.connected() { return false }
-        m.connecting = false
+        m.link = .Open
     }
     if ev.readable {
         let data = std.bytes.Bytes.new()
@@ -108,10 +129,27 @@ fn Model.expire(mut m: Model, clients: Map<u64, Client>, now: u64, mut replies: 
     }
 }
 
-fn Model.shutdown(move m: Model, mut poll: std.sys.Poller, mut replies: Vec<Reply>)
+fn Model.shutdown(mut m: Model, mut poll: std.sys.Poller, now: u64, mut replies: Vec<Reply>)
     needs { std.sys.Net, std.sys.Poll } {
     for stream in m.jobs.keys() {
         if m.jobs.remove(stream) is .Some(job) { replies.push(Reply { client: job.client }) }
     }
-    m.socket.close(mut poll)
+    let old = std.mem.replace(mut m.socket, Socket { raw: -1, id: m.socket.id })
+    old.close(mut poll)
+    m.link = .Down
+    m.deadline = now + REDIAL_MS
+}
+
+@derive(Copy)
+enum Slot { Use { index: u64 }, Busy, Down }
+
+// The next open connection with a free stream, starting after the last one used.
+fn pick(pool: Vec<Model>, mut cursor: u64) -> Slot {
+    let slot: Slot = .Down
+    for _ in 0..pool.len() {
+        cursor = (cursor + 1) % pool.len()
+        if pool[cursor].has_room() { return .Use { index: cursor } }
+        if pool[cursor].link is .Open { slot = .Busy }
+    }
+    slot
 }
