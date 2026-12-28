@@ -1899,3 +1899,14 @@ Results of what was still running in the 21:25 entry above.
 - **A lost turn:** the first try at this measurement stopped at once, since the frozen copy had no `stt-eval`. Nothing was measured. The script now checks its inputs before it queues.
 - **Not eligible for publication,** like every other run here: three pods from outside the benchmark were on the node.
 - **Source:** `results/homelab/v2/rattle-hc-2` (local).
+
+### 2026-12-28 04:27 — Rattle: a side-by-side comparison of the versions, with its rule written first
+
+- **Why:** the searches of `rattle-first`, `rattle-hc-1` and `rattle-hc-2` ran hours apart, so 4,800, 5,200 and 5,000 can't be told from drift.
+- **Design:** those three and `rattle-hc-3`, once it has passed its checks, at 5,000, 5,100 and 5,200. Three turns on the node, each with every version once at every load: 36 attempts, 9 per version. The versions run next to each other at the same load, in an order that rotates. Every attempt gets a new pod. An INVALID attempt is repeated once in the same turn. Nothing else is dropped or repeated.
+- **Measure:** the newest frame's p95, the gate that fails at the edge, paired by turn and load. Passes are reported too, but decide nothing: there are too few.
+- **Rule:** one version is slower than another if it is worse in at least 8 of the 9 pairs (chance alone gives that 2% of the time in one direction). Otherwise the comparison says that they can't be told apart, and not that they are equal. If a pair is missing, all but one of the rest have to agree.
+- **Comparisons, in this order:** (1) `rattle-hc-1` against `rattle-hc-2`: does the repair cost capacity? (2) `rattle-first` against `rattle-hc-2`: does change 1 still help? (3) `rattle-hc-2` against `rattle-hc-3`: do the session rules cost anything?
+- *Predictions: (1) `rattle-hc-2` is slower (55%). (2) `rattle-first` is slower (85%). (3) can't be told apart (80%).*
+- **What it can't say:** it sets no confirmed limit. And if (1) comes true, it shows that the repair as a whole costs something, not that the lock does. That needs a profile. A cheaper design would have to pass the same proof.
+- **Limits of the hill climb:** `rattle-hc-2` was measured without a gain and `rattle-hc-3` isn't expected to bring one. If `rattle-hc-4` doesn't either, that is three in a row, and it stops there.
