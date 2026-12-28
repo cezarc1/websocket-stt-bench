@@ -34,6 +34,11 @@ fn Session.accept(mut s: Session, opcode: vein.ws.Opcode, data: [u8], now: u64, 
     0
 }
 
+// A tick that has nothing to send is skipped on schedule, even when no stream is free.
+fn Session.wants_stream(s: Session) -> bool {
+    s.started && !s.busy && s.pending.len() > 0
+}
+
 // Advance the original schedule even if this tick is empty or busy. Never
 // queue a catch-up burst. Audio received during inference stays in pending.
 fn Session.due(mut s: Session, now: u64, interval: u64) -> Option<Batch> {

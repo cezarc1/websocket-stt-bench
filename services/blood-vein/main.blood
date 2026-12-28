@@ -68,7 +68,8 @@ fn Server.tick(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
         if now < deadline { continue }
         // Every stream is busy. Keep the audio and the original deadline, so the
         // wait shows up as lateness and the next pass tries again.
-        let slot = if waiting { Slot.Down } else { pick(s.pool, mut s.cursor) }
+        let needs_stream = !waiting && current.audio.wants_stream()
+        let slot = if needs_stream { pick(s.pool, mut s.cursor) } else { Slot.Down }
         if slot is .Busy { continue }
         let .Some(c) = s.clients.remove(id) else { continue }
         if waiting {

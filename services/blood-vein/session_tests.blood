@@ -18,10 +18,13 @@ test "a quiet client flushes once and a slow model never gets a second request" 
     let .Some(first) = s.due(1012, 1000) else { assert false; return }
     assert first.oldest == 1 && first.newest == 1 && first.late_ms == 2
     assert s.accept(.Binary, pcm, 1020, 0) == 0
+    // Mid-request it asks for no stream, so a full pool can't move its schedule.
+    assert !s.wants_stream()
     assert s.due(2010, 1000) is .None
     assert s.accept(.Binary, pcm, 2040, 0) == 0
     assert s.pending.len() == 1280
     s.busy = false
+    assert s.wants_stream()
     assert s.due(3009, 1000) is .None
     let .Some(next) = s.due(3010, 1000) else { assert false; return }
     assert next.oldest == 2 && next.newest == 3 && next.pcm.len() == 1280
