@@ -28,11 +28,11 @@ On one vCPU that leaves us just **2 microseconds of CPU time per frame** on aver
 
 So, how many concurrent clients can we serve before we violate our SLO?
 
-![Bars show concurrent streams on 1 vCPU, colored by how each server handles a session. Dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled at least 13,200 streams on 1 vCPU and 12,400 on 2. OCaml 5.4.1 and OxCaml 5.2.0+ox shared a custom epoll loop and handled 9,700 and 9,600 streams respectively. C++23 with uWebSockets handled 8,700.](docs/capacity-by-vcpu.png)
+![Bars show concurrent streams on 1 vCPU, colored by how each server handles a session. Dots show totals on 2 vCPUs. Rust 1.95.0 with mio handled at least 13,200 streams on 1 vCPU and 12,400 on 2. Blood 0.0.25 with Vein handled 13,000 on 1 vCPU and at least 13,300 on 2. OCaml 5.4.1 and OxCaml 5.2.0+ox shared a custom epoll loop and handled 9,700 and 9,600 streams respectively. C++23 with uWebSockets handled 8,700.](docs/capacity-by-vcpu.png)
 
-![Same measurements. Rust and C++ compile ahead of time without a garbage collector. OCaml, OxCaml and Go compile ahead of time with one. Bun, Java, Scala and Elixir run on VMs with a JIT and garbage collection. Both Python builds use an interpreter and garbage collection.](docs/capacity-by-runtime.png)
+![Same measurements. Rust, Blood and C++ compile ahead of time without a garbage collector. OCaml, OxCaml and Go compile ahead of time with one. Bun, Java, Scala and Elixir run on VMs with a JIT and garbage collection. Both Python builds use an interpreter and garbage collection.](docs/capacity-by-runtime.png)
 
-![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and at least 13,200 in 1,197 lines with mio.](docs/loc-vs-capacity.png)
+![Lines of code vs. concurrent streams on 1 vCPU. Both Python 3.15.2 builds handled 1,700 streams in 597 lines. Rust 1.95.0 handled 7,400 in 617 lines with Tokio and at least 13,200 in 1,197 lines with mio. Blood 0.0.25 handled 13,000 in 575 lines.](docs/loc-vs-capacity.png)
 
 ## How I'd read these charts
 
@@ -84,13 +84,14 @@ We assume we can scale horizontally without limit by adding replicas. Here we me
 
 These are exploratory results from one machine (Intel i9-13900F). I'd treat differences under **10%** as ties.
 
-### Concurrent streams across all 15 servers
+### Concurrent streams across all 16 servers
 
-Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest load that passed twice.
+Ranked by capacity on 1 vCPU. The top two are too close to call. Unless marked **≥**, each count is the highest load that passed twice.
 
 | Server                                                             | Concurrency model          |     1 vCPU |      2 vCPUs | Lines of code |
 |--------------------------------------------------------------------|----------------------------|-----------:|-------------:|--------------:|
 | [Rust 1.95.0 / `mio` (two threads)](services/rust-sync)            | agent-written event loop   | **≥ 13,200** |  12,400§ |         1,197 |
+| [Blood 0.0.25 / Vein](services/blood-vein)¶                         | agent-written event loop   | **13,000** |     ≥ 13,300 |           575 |
 | [OCaml 5.4.1 / custom epoll loop](services/ocaml-epoll)            | agent-written event loop   |      9,700 |            — |           985 |
 | [OxCaml 5.2.0+ox / custom epoll loop](services/ocaml-oxcaml-epoll) | agent-written event loop   |      9,600 |            — |           980 |
 | [C++23 / uWebSockets](services/cpp23-uwebsockets)                  | event loop callbacks       |      8,700 |     ≥ 12,600 |         1,303 |
@@ -110,6 +111,7 @@ Ranked by capacity on 1 vCPU. Unless marked **≥**, each count is the highest l
 - **—** The event loop or scheduler runs on a single thread.
 - **§** On 2 vCPUs this server fails on [short bursts of errors](services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1), not on CPU. It also had a second round of tuning on December 28 that most of the others didn't get.
 - **†** The server ran with a [tuned deployment setting](docs/RESULTS.md#the-rows-that-depend-on-a-setting).
+- **¶** Added on December 28 and tuned from a profile. Past its 1 vCPU limit it runs out of memory and dies. Long runs, clients that stop reading and losing the model server under load are [untested](docs/RESULTS.md#blood-a-new-language-and-what-its-compiler-didnt-catch).
 - **‡** Added on December 28, after the charts. [What its proofs cover, and what they don't](docs/RESULTS.md#rattle-the-one-with-proofs).
 
 ### What counts as a pass?
@@ -143,7 +145,7 @@ docker compose --profile single --profile loadgen down
 
 - [ ] Give the agents the same small change in each language. Measure elapsed time, CPU time and attempts until tests pass. Track initial builds separately from incremental edits.
 - [ ] Add [Rattle](services/rattle) to the charts, and measure it on 2 vCPUs.
-- [ ] Add [Blood](https://github.com/anomalyco/blood). I'm curious how much time its incremental checks and selective test runs would save here.
+- [ ] Test [Blood](services/blood-vein) with long runs, clients that stop reading and a model server that goes away. I'm also curious how much time its incremental checks and selective test runs would save here.
 
 ---
 

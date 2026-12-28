@@ -12,7 +12,7 @@ Same node, placement, harness and gates as run10 below. What changed:
 - The load generator connects by address. Looking the server up by name for every session was failing runs on its own ([findings](research/findings.md), item 10).
 - Each search starts at the previous edge instead of from scratch.
 
-A number is still the highest load with two passes and a fail above it. Rust on `mio` was measured again on 2026-12-28 with the same harness, after a second round of tuning. Above about 12,500 to 13,200 sessions the load generator ends the measurement, so rows marked "≥" are lower bounds. The limits listed for run10 apply here too, except the reused pod.
+A number is still the highest load with two passes and a fail above it. Rust on `mio` was measured again on 2026-12-28 with the same harness, after a second round of tuning. Blood was measured with it the same day. Above about 12,500 to 13,200 sessions the load generator ends the measurement, so rows marked "≥" are lower bounds. The limits listed for run10 apply here too, except the reused pod.
 
 ## How the run10 numbers were measured (2026-12-16)
 

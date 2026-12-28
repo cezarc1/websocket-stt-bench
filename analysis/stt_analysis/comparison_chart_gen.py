@@ -51,12 +51,13 @@ SCALA_PEKKO = "Scala 3.3.7 / Pekko"
 PYTHON_FT = f"{PYTHON}t free-threaded"
 PYTHON_GIL = f"{PYTHON} GIL"
 ELIXIR_PHOENIX = "Elixir 1.19.5 / Phoenix"
+BLOOD_VEIN = "Blood 0.0.25 / Vein"
 
 # (name, sessions at 1 vCPU, sessions at 2 vCPU or None, LoC,
 #  label dx_pts, dy_pts, horizontal alignment)
 # 1 vCPU: edges after the 2026-12-17 review fixes, Rust / Tokio after its session
 # loop was rewritten on 12-19 (image lean-only), Rust / mio after its copies were
-# removed on 12-28 (image exp3-direct) (co-located, pinned homelab,
+# removed on 12-28 (image exp3-direct), Blood on 12-28 (image blood-loops) (co-located, pinned homelab,
 # harness v2, load generator connecting by Service IP; docs/research/LOG.md).
 # Confirmed = passed twice with a fail one step above; PASSED_ONCE below marks
 # the rest. Five servers are shown at a changed deployment setting, see
@@ -66,6 +67,7 @@ ELIXIR_PHOENIX = "Elixir 1.19.5 / Phoenix"
 # infrastructure files are in that script.
 RUNTIMES: list[tuple[str, int, int | None, int, int, int, str]] = [
     (RUST_MIO, 13200, 12400, 1197, -14, 8, "right"),
+    (BLOOD_VEIN, 13000, 13300, 575, -14, 8, "right"),
     (OCAML, 9700, None, 985, 0, 0, "left"),
     (OXCAML, 9600, None, 980, 14, 0, "left"),
     (CPP_UWS, 8700, 12600, 1303, -10, 0, "right"),
@@ -85,7 +87,7 @@ PASSED_ONCE: set[str] = set()
 # Lower bounds: the load generator's send lag, not the server, ended the
 # measurement (attempts above were INVALID, not FAIL).
 LOWER_BOUND_1VCPU = {RUST_MIO}
-LOWER_BOUND_2VCPU = {CPP_UWS}
+LOWER_BOUND_2VCPU = {CPP_UWS, BLOOD_VEIN}
 # False while the 4-vCPU data below predates the images the other sizes were
 # measured on; the scaling chart mixes sizes, so it is then not drawn.
 FOUR_VCPU_IS_CURRENT = True
@@ -154,6 +156,7 @@ NOT_MEASURED_WHY = {
     CPP_UWS: "not measured: 2 vCPU is already at the\nload generator's limit",
 }
 # Rust / mio is left out: it held more on 1 vCPU than on 2, so there is no step to fit.
+# Blood is left out too: 2 vCPU is a lower bound and 4 wasn't measured.
 SCALING_ORDER = [
     ELIXIR_PHOENIX,
     PYTHON_FT,
@@ -173,7 +176,7 @@ LABEL_OFFSET = {1: (6, -13), 2: (0, -15), 4: (0, 9)}
 # Group by how the gateway coordinates a session. Several models use epoll
 # underneath. Helidon receives callbacks but runs its flush and write loops
 # on virtual threads. Both Python builds use the same asyncio tasks.
-CUSTOM_LOOPS = {RUST_MIO, OCAML, OXCAML}
+CUSTOM_LOOPS = {RUST_MIO, BLOOD_VEIN, OCAML, OXCAML}
 CALLBACKS = {CPP_UWS, TYPESCRIPT_BUN}
 ASYNC_TASKS = {RUST_TOKIO, OCAML_ASYNC, OXCAML_ASYNC, PYTHON_FT, PYTHON_GIL}
 LIGHTWEIGHT_THREADS = {GO_HTTP, JAVA_HELIDON}
@@ -198,7 +201,7 @@ SESSION_MODELS = [
 # Classify the gateway's session code in the benchmark builds. The JVM,
 # Bun's JavaScriptCore and the BEAM all have JITs. CPython uses reference
 # counting and a cycle collector, even when the I/O server is native code.
-AOT_NO_GC = {CPP_UWS, RUST_MIO, RUST_TOKIO}
+AOT_NO_GC = {BLOOD_VEIN, CPP_UWS, RUST_MIO, RUST_TOKIO}
 AOT_GC = {GO_HTTP, OXCAML, OCAML, OXCAML_ASYNC, OCAML_ASYNC}
 JIT_GC = {TYPESCRIPT_BUN, JAVA_HELIDON, SCALA_PEKKO, ELIXIR_PHOENIX}
 INTERPRETED_GC = {PYTHON_FT, PYTHON_GIL}

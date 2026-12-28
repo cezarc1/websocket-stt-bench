@@ -9,6 +9,7 @@ Concurrent WebSocket sessions held inside the [SLO](METHODOLOGY.md#the-slo-what-
 | Runtime | How it is written | 1 vCPU | 2 vCPU | LoC | Runs |
 |---|---|---:|---:|---:|---|
 | Rust 1.95.0 / `mio` (two threads), no async runtime | epoll event loops, agent-written | **≥ 13200** (harness limit) | 12400 | 1197 | [runs](../services/rust-sync/BENCHMARK.md) |
+| [Blood 0.0.25](https://github.com/anomalyco/blood) / Vein | poll event loop, agent-written | **13000** | ≥ 13300 (harness limit) | 575 | [runs](../services/blood-vein/BENCHMARK.md) |
 | OCaml 5.4.1, no Async (the OxCaml row's source, stock compiler) | epoll event loop, agent-written | 9700 | — | 985 | [runs](../services/ocaml-epoll/BENCHMARK.md) |
 | [OxCaml 5.2.0+ox](https://oxcaml.org/), no Async | epoll event loop, agent-written | 9600 | — | 980 | [runs](../services/ocaml-oxcaml-epoll/BENCHMARK.md) |
 | C++23 / [uWebSockets](https://github.com/uNetworking/uWebSockets) | epoll event loop (the library's) | 8700 | ≥ 12600 (harness limit) | 1303 | [runs](../services/cpp23-uwebsockets/BENCHMARK.md) |
@@ -29,11 +30,12 @@ The [build pins](../versions.lock.toml) include Clang 21.1.8 for C++23 and Erlan
 How to read it:
 
 - "How it is written" is the strategy, not the runtime. On Linux every server here ends up on epoll. What differs is whether the server's own code runs as callbacks on the event loop, or a runtime such as Tokio, OCaml's Async or Go's scheduler runs tasks, goroutines, threads or actors on top of it.
-- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Rattle on 12-28, and it isn't in the charts), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
+- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Blood on 12-28; Rattle on 12-28, and it isn't in the charts), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
 - Unless marked "≥", each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
 - "≥" rows are lower bounds: above about 12,500 sessions the load generator, not the server, ends the measurement.
 - Rust on `mio` holds less on 2 vCPU than on 1. At 2 vCPU it fails on [short bursts of errors](../services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1) with CPU to spare.
-- That server has now been tuned from a profile, like async Rust and Rattle. The others only had the code review, so part of its lead is extra attention.
+- That server has now been tuned from a profile, like async Rust, Rattle and Blood. The others only had the code review, so part of its lead is extra attention.
+- Rust on `mio` and Blood are too close to rank at 1 vCPU. Blood's limit is its own: [past it, it runs out of memory and dies](#blood-a-new-language-and-what-its-compiler-didnt-catch).
 - "—" means a single event loop that can't use a second core.
 - Another workload was idling on the node during the run, so by the harness's own rules these are exploratory, not final.
 
@@ -109,7 +111,7 @@ We tested six implementations at 4 vCPUs on December 18, 2026. For each one, we 
 - **Go's 2-vCPU number is a dip, not a limit:** 5700 → 6900 → at least 12500. It fails at 2 vCPU using about 1.3 of 2 cores; at 4 vCPU the load generator gives out first. Cause not isolated.
 - **Free-threading doesn't pay at any size here:** the GIL build (four worker processes) holds 5200 at 4 vCPU against 4800 for the free-threaded build (four threads); they tie at 1 and 2 vCPU.
 - **Java lands 19% under its curve** (11000) because its 3 GiB heap, sized for one core, runs out; past that it sheds most sessions.
-- Rust on `mio` isn't in the chart. It held more on 1 vCPU than on 2, so there is no step to fit.
+- Rust on `mio` isn't in the chart. It held more on 1 vCPU than on 2, so there is no step to fit. Blood isn't either: its 2-vCPU number is a lower bound, and it wasn't run at 4.
 - The five servers with confirmed limits handled 69–76% as many streams per vCPU at 4 vCPUs as they did at 1. We assume horizontal scaling has no upper limit. We measured vertical scaling with [one gateway pod](../scripts/bench/homelab/cluster_attempt.py) at a time.
 - Not run at 4 vCPU: Async Rust and C++ (beyond what the harness can drive) and the two-thread Rust build.
 
