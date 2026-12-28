@@ -1,6 +1,6 @@
 # Blood + Vein
 
-Can an agent build the same gateway in Blood and get the protocol right? This is the local correctness pass. We haven't measured capacity.
+Can an agent build the same gateway in Blood and get the protocol right? It passes conformance on macOS and in Linux containers. We haven't measured capacity yet.
 
 From the repo root on Apple Silicon with Clang 16+, Rust, Git and just installed, run
 
@@ -13,20 +13,25 @@ just blood-conformance
 
 `blood-conformance` builds the gateway, Rust simulator and conformance runner. It uses temporary ports and shuts down its own processes. The native tests use fixed delays. Compose uses the simulator's usual jitter.
 
-**Can the server pass while two requests overlap?** Ordered replies alone wouldn't tell us. [The extra Bun test](tests/slow-model.mjs) makes inference take 1.5 seconds, sends more audio during the first request and checks the simulator's own timestamps. It also closes the socket during a third request.
+**Can the server pass while two requests overlap?** Ordered replies alone wouldn't tell us. [The extra Bun test](tests/slow-model.mjs) makes inference take 1.5 seconds, sends more audio during the first request and checks the simulator's own timestamps. It also closes the socket during a third request. [The adversarial test](tests/adversarial.mjs) opens 600 requests at once, drops 180 clients during inference and checks that the close code survives a client that keeps sending.
 
-For the local Linux container use `docker compose --profile single up --build blood-vein-single`. The gateway serves `/health` and `/ws/stt` on host port 9401. Stop it with `docker compose --profile single down` in the same project. The full `just conformance` suite includes Blood.
+For the local Linux container use `docker compose --profile single up --build blood-vein-single`. The gateway serves `/health` and `/ws/stt` on host port 9401. Stop it with `docker compose --profile single down` in the same project. `just conformance blood-vein` runs the shared conformance suite against it.
 
 ## How it works
 
-One [poll loop](main.blood) handles WebSockets and a shared cleartext HTTP/2 connection to the simulator. Vein handles the upgrade and WebSocket frames. Blood's HTTP package handles HTTP/2. The [session](session.blood) swaps out its audio buffer on a nonempty tick. While inference is pending it skips ticks and keeps appending to a fresh buffer, up to 500 frames. A new client always gets a new ID so a late reply can't go to a reused socket.
+One [poll loop](main.blood) handles the WebSockets and a pool of cleartext HTTP/2 connections to the simulator, 16 unless `INFERENCE_HTTP_CLIENTS` says otherwise. Vein handles the upgrade and WebSocket frames. Blood's HTTP package handles HTTP/2. The [session](session.blood) swaps out its audio buffer on a nonempty tick. While inference is pending it skips ticks and keeps appending to a fresh buffer, up to 500 frames.
 
-This first version scans deadlines every 10 ms. All clients share one upstream connection, so a disconnect affects all its pending requests. It resolves the simulator's IPv4 address at startup. The two Compose profiles run the same single loop.
+Each upstream connection carries at most 100 requests. If all of them are full, a flush waits for a free stream and reports the wait as lateness. Losing a connection affects only the requests on it, and it's redialed after a second. The simulator's IPv4 address is resolved once at startup.
+
+Clients live in a `SlotMap` and are changed in place. Its keys are generational and double as poll tokens, so a late reply can't go to a client that reused a slot. Deadlines are still scanned every 10 ms. The two Compose profiles run the same single loop.
 
 ## Agent Build Log
 
-- Blood 0.0.25 and Vein 0.1.100 at `12c8f658`. [Package lock](package.lock) pins the full revisions. The seven production files contain 549 nonblank, noncomment lines including socket glue. This raw count excludes tests and package metadata.
+- Blood 0.0.25 and Vein 0.1.100 at `12c8f658`. [Package lock](package.lock) pins the full revisions. `scripts/loc_count.py --files blood-vein` gives the current line count. The first version had 549 lines, 78 of them socket glue.
 - About eight minutes to the first native conformance pass after the research spike. Two type-check fixes covered a `try` expression and an optional string. The first native end-to-end run passed all seven cases. No human debugging was needed.
-- One local Docker run saw 701 ms between replies, below the 750 ms minimum. The unchanged image passed the next two runs. We haven't isolated the cause. In a separate native check, losing the simulator mid-request closed the socket with `1011`. A fresh session succeeded after restart.
+- One local Docker run saw 701 ms between replies, below the 750 ms minimum. The unchanged image passed the next two runs. The simulator's configured delays can't produce a gap below about 774 ms in that test. A packet trace on Linux showed the simulator's replies held for 40 ms until our delayed ACK arrived. That and the 10 ms deadline scan would explain most of the difference, but we haven't reproduced the 701 ms. In a separate native check, losing the simulator mid-request closed the socket with `1011`. A fresh session succeeded after restart.
 - A clean Docker build needed one retry. Blood's frozen mode requires cached packages, so we fetch the locked dependencies first. Blood 0.0.25 has no formatter.
 - Agent debuggability **2/5** on the playbook's scale. The compiler identified the type errors precisely. The trickier part was socket ownership. Blood's map requires discardable values, which rules out storing a linear file descriptor directly. [socket.blood](socket.blood) keeps the raw descriptor conversions in one place.
+- The first version dropped clients under load. It put every request on one HTTP/2 connection, the simulator allows 200 at a time, and a refused request closed the client with `1013`. Conformance never opens that many, and nothing in the types hints at a peer's limit. The pool that replaced it type-checked the first time.
+- Taking a client out of the map, changing it and putting it back was the natural way to satisfy ownership. It also copied the whole WebSocket state twice per audio frame. The compiler and lint said nothing. `perf` with a `--symbols` build found it.
+- `blood show`, `blood map --sig` and `blood guide` made it quick to read library source without leaving the shell. The compiler also refused a mutation through a call result because the write could be lost on a copy.
