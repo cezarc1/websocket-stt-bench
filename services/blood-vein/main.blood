@@ -1,15 +1,15 @@
 namespace gateway
 
-// Poll tokens: 0 is the listener, then one per upstream connection, then clients.
+// Poll tokens: 0 is the listener, then one per upstream connection. Clients use
+// their slot key, which is always above 2^32.
 const LISTENER: u64 = 0
 
 struct Server {
     poll: std.sys.Poller,
     listener: Socket,
-    clients: Map<u64, Client> = Map.new(),
+    clients: std.SlotMap<Client> = std.SlotMap.new(),
     pool: Vec<Model>,
     cursor: u64 = 0,
-    next_id: u64,
     cfg: Config,
     scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
@@ -17,73 +17,73 @@ struct Server {
 fn Server.accept_ready(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     for _ in 0..64 {
         let .Some(fd) = s.listener.accept() else { break }
-        let id = s.next_id
-        s.next_id += 1
-        let .Some(socket) = register(mut s.poll, move fd, id) else { continue }
-        let client = new_client(move socket, now, phase_ms(s.cfg.jitter))
-        s.clients.insert(id, move client)
+        let .Some(socket) = adopt(move fd) else { continue }
+        let key = s.clients.insert(new_client(move socket, now, phase_ms(s.cfg.jitter)))
+        let i = s.clients.len() - 1
+        let all = s.clients.values_mut()
+        if !all[i].socket.watch(mut s.poll, key.raw()) { s.drop_client(i) }
     }
 }
 
-fn Server.keep(mut s: Server, move c: Client) needs { std.sys.Net, std.sys.Poll } {
-    if c.flush(mut s.poll) {
-        let id = c.socket.id
-        s.clients.insert(id, move c)
-    } else {
-        c.socket.close(mut s.poll)
-    }
+// Clients are changed where they sit. Moving one out of the map and back copies
+// the whole WebSocket state, and that would happen on every audio frame.
+fn Server.settle(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let all = s.clients.values_mut()
+    if !all[i].flush(mut s.poll) { s.drop_client(i) }
+}
+
+// The last client moves into the gap, so index loops must run backwards.
+fn Server.drop_client(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let key = s.clients.keys_view()[i]
+    if s.clients.remove(key) is .Some(c) { c.socket.close(mut s.poll) }
 }
 
 fn Server.client_ready(mut s: Server, ev: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    let .Some(c) = s.clients.remove(ev.token.raw) else { return }
-    if ev.error || (ev.readable && !c.read(mut s.scratch, now, s.cfg.interval)) || ev.hangup {
-        c.socket.close(mut s.poll)
-        return
-    }
-    s.keep(move c)
+    let .Some(key) = std.SlotMap.Key.from_raw<Client>(ev.token.raw) else { return }
+    let .Some(i) = s.clients.index_of(key) else { return }
+    let all = s.clients.values_mut()
+    let lost = ev.error
+        || (ev.readable && !all[i].read(mut s.scratch, now, s.cfg.interval))
+        || ev.hangup
+    if lost { s.drop_client(i) } else { s.settle(i) }
 }
 
 fn Server.deliver(mut s: Server, move replies: Vec<Reply>, now: u64) needs { std.sys.Net, std.sys.Poll } {
     for reply in move replies {
-        let .Some(c) = s.clients.remove(reply.client) else { continue }
-        c.audio.busy = false
-        if !c.closing {
-            match reply.json {
-                .Some(json) => {
-                    if !(c.ws.send_text(json, now) is .Enqueued) { c.stop(1013, now) }
-                },
-                .None => c.stop(1011, now),
-            }
-        }
-        s.keep(move c)
+        let .Some(i) = s.clients.index_of(reply.client) else { continue }
+        let all = s.clients.values_mut()
+        all[i].reply(reply.json, now)
+        s.settle(i)
     }
 }
 
 // The poll timeout is independent of frame arrivals. Monotonic deadlines
 // keep each connection on its own schedule even after a missed tick.
 fn Server.tick(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    for id in s.clients.keys() {
-        let .Some(current) = s.clients.get_view(id) else { continue }
+    let i = s.clients.len()
+    while i > 0 {
+        i -= 1
+        let current = s.clients.values_view()[i]
         let waiting = current.closing || !current.audio.started
         let deadline = if waiting { current.deadline } else { current.audio.next_flush }
         if now < deadline { continue }
-        // Every stream is busy. Keep the audio and the original deadline, so the
-        // wait shows up as lateness and the next pass tries again.
-        let needs_stream = !waiting && current.audio.wants_stream()
-        let slot = if needs_stream { pick(s.pool, mut s.cursor) } else { Slot.Down }
-        if slot is .Busy { continue }
-        let .Some(c) = s.clients.remove(id) else { continue }
         if waiting {
-            c.socket.close(mut s.poll)
+            s.drop_client(i)
             continue
         }
-        if c.audio.due(now, s.cfg.interval) is .Some(batch) {
+        // Every stream is busy. Keep the audio and the original deadline, so the
+        // wait shows up as lateness and the next pass tries again.
+        let slot = if current.audio.wants_stream() { pick(s.pool, mut s.cursor) } else { Slot.Down }
+        if slot is .Busy { continue }
+        let key = s.clients.keys_view()[i]
+        let all = s.clients.values_mut()
+        if all[i].audio.due(now, s.cfg.interval) is .Some(batch) {
             let ok = if slot is .Use { index } {
-                s.pool[index].submit(s.cfg, id, move batch, now)
+                s.pool[index].submit(s.cfg, key, move batch, now)
             } else { false }
-            if !ok { c.stop(1013, now) }
+            if !ok { all[i].stop(1013, now) }
+            s.settle(i)
         }
-        s.keep(move c)
     }
 }
 
@@ -150,7 +150,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         std.sys.Stdio.eprintln("Blood gateway listening on ${cfg.port}")
         let pool: Vec<Model> = []
         for i in 0..cfg.clients { pool.push(new_model(i + 1)) }
-        let server = Server { poll, listener, pool, next_id: cfg.clients + 1, cfg }
+        let server = Server { poll, listener, pool, cfg }
         server.run()?
         0
     }

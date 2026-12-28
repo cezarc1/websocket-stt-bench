@@ -7,14 +7,16 @@ const REDIAL_MS: u64 = 1000
 // audio is lost, so stay under it and use more connections instead.
 const MAX_STREAMS: u64 = 100
 
+// Client keys are generational, so a late reply can't reach a client that reused
+// a slot.
 struct Job {
-    client: u64,
+    client: std.SlotMap.Key<Client>,
     deadline: u64,
     batch: Batch,
 }
 
 struct Reply {
-    client: u64,
+    client: std.SlotMap.Key<Client>,
     json: Option<str> = .None,
 }
 
@@ -63,7 +65,7 @@ fn Model.has_room(m: Model) -> bool {
     m.link is .Open && m.jobs.len() < MAX_STREAMS && m.socket.tx.len() <= 8_388_608
 }
 
-fn Model.submit(mut m: Model, cfg: Config, client: u64, move batch: Batch, now: u64) -> bool {
+fn Model.submit(mut m: Model, cfg: Config, client: std.SlotMap.Key<Client>, move batch: Batch, now: u64) -> bool {
     let req = http.H2Message.request(.Post, cfg.url) ?? return false
     req.headers.push(http.H2Field.new("x-cpu-passes", "${cfg.passes}"))
     req.headers.push(http.H2Field.new("content-type", "application/octet-stream"))
@@ -114,7 +116,7 @@ fn Model.ready(mut m: Model, ev: std.sys.PollEvent, mut buf: std.bytes.Bytes, cf
     !ev.hangup
 }
 
-fn Model.expire(mut m: Model, clients: Map<u64, Client>, now: u64, mut replies: Vec<Reply>) {
+fn Model.expire(mut m: Model, clients: std.SlotMap<Client>, now: u64, mut replies: Vec<Reply>) {
     for stream in m.jobs.keys() {
         let .Some(job) = m.jobs.get_view(stream) else { continue }
         let id = job.client

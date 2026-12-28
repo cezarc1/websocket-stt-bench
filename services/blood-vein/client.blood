@@ -25,6 +25,17 @@ fn Client.stop(mut c: Client, code: u16, now: u64) {
     c.mark_closing(now)
 }
 
+fn Client.reply(mut c: Client, json: Option<str>, now: u64) {
+    c.audio.busy = false
+    if c.closing { return }
+    match json {
+        .Some(text) => {
+            if !(c.ws.send_text(text, now) is .Enqueued) { c.stop(1013, now) }
+        },
+        .None => c.stop(1011, now),
+    }
+}
+
 priv fn Client.mark_closing(mut c: Client, now: u64) {
     c.closing = true
     c.deadline = now + 500

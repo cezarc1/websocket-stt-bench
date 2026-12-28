@@ -9,19 +9,28 @@ struct Socket {
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
-fn register(mut poll: std.sys.Poller, move fd: std.os.Fd, id: u64) -> Option<Socket>
-    needs { std.sys.Poll, std.sys.Net } {
+fn adopt(move fd: std.os.Fd) -> Option<Socket> needs { std.sys.Net } {
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
         std.sys.Net.close_quiet(move fd)
         return .None
     }
-    let raw = std.os.into_raw(move fd)
+    .Some(Socket { raw: std.os.into_raw(move fd), id: 0 })
+}
+
+fn Socket.watch(mut s: Socket, mut poll: std.sys.Poller, id: u64) -> bool needs { std.sys.Poll } {
+    s.id = id
     let token = std.sys.Token { raw: id }
-    if (try std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))) is .Err(_) {
-        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    (try std.sys.Poll.register(mut poll, s.raw, token, std.sys.Interest.of(.Readable))) is .Ok(_)
+}
+
+fn register(mut poll: std.sys.Poller, move fd: std.os.Fd, id: u64) -> Option<Socket>
+    needs { std.sys.Poll, std.sys.Net } {
+    let .Some(socket) = adopt(move fd) else { return .None }
+    if !socket.watch(mut poll, id) {
+        socket.close(mut poll)
         return .None
     }
-    .Some(Socket { raw, id })
+    .Some(move socket)
 }
 
 fn Socket.close(move s: Socket, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
