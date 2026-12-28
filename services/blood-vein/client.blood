@@ -156,7 +156,7 @@ fn Client.read(mut c: Client, mut buf: std.bytes.Bytes, now: u64, interval: u64)
 }
 
 fn Client.flush(mut c: Client, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Net } {
-    if c.upgraded {
+    if c.upgraded && c.ws.queued_messages() > 0 {
         let pending = c.ws.next_outbound(0)
         c.socket.tx.push_bytes(pending.view_of())
     }

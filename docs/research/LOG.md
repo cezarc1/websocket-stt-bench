@@ -1738,3 +1738,16 @@ Ran: `blood-bigbatch` (`12e2eaa`, sha256:e5644599), campaign `blood-1vcpu-bigbat
 - Reproduced without load: 400 clients on 100 streams got between 0 and 4 replies each. With the scan resuming where it ran out, 2 each. A first version of the test with 200 clients passed on the broken code.
 
 Next, queued: `blood-fair` = fair sharing plus 32 connections, then a node profile. Prediction: confirmed 9,800–10,600 (65%), stopped by newest p50 (75%), because the CPU is already full at 8,500.
+
+### 2026-12-28 05:35 — Blood, 1 vCPU: 9,700 → 10,300, then a collapse that wasn't about CPU limits
+
+Ran: `blood-fair` (`8091586`, sha256:9a00a170), campaign `blood-1vcpu-fair`, 8 attempts, then a profile at 9,500. In-cluster conformance passed first.
+
+- Confirmed 10,300 (two passes, newest p50 about 155–160 ms, 1.0 cores). First fail 10,400. The count was inside the prediction. The reason wasn't: I expected newest p50 to cross 200 ms, and it never came close.
+- At 10,400 the server held 159 ms for 25 s. Then replies per second fell from 10,400 to about 2,000 over 16 s, and 6,434 sessions were closed within 0.4 s. The same happened at 10,800 and 11,500, earlier each time. The gateway's average CPU at 11,500 was 0.70 cores because most of its clients were gone.
+- Cause of the slowdown: Vein's parser moves its whole buffer to the front after every frame. With one frame per read that is free. With a backlog, each read holds dozens of frames and each one moves the rest. Reproduced locally with 1,200 clients on 0.12 CPUs: 65% of the time was in `Bytes.consume`. The profile at 9,500 on the node had shown nothing of it, because a healthy server doesn't have the backlog.
+- Cause of the mass close, by inference: Blood's HTTP/2 client refuses requests once 8 MB is queued on a connection. The gateway didn't know, and closed the session on each refusal. A unit test shows the refusal. The closed sessions are one run in the tick's scan order, which fits. Gateway logs and close codes weren't captured, so this isn't a direct reading.
+- After the fix, same overload (1,200 clients, 0.15 and 0.12 CPUs): 0 clients lost, against 1,200 and 1,136 before.
+- CPU at a healthy 1,000 clients, local: 32.7% → 28.4% from decoding audio in place, → 26.8% from sizing the audio buffer up front and skipping empty flushes. About 73% of what remains is the kernel.
+
+Next, queued: `blood-cursor`. Prediction: confirmed 11,500–13,000 (60%), and past the limit latency climbs without mass closes (80%).

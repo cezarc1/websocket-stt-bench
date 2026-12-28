@@ -1,6 +1,7 @@
 namespace gateway
 
 const FRAME_BYTES: u64 = 640
+const PCM_PER_SECOND: u64 = 50 * FRAME_BYTES
 // Cap queued audio at ten seconds even when the simulator stops responding.
 const MAX_PCM: u64 = 500 * FRAME_BYTES
 
@@ -30,6 +31,8 @@ fn Session.accept(mut s: Session, opcode: vein.ws.Opcode, data: [u8], now: u64, 
     if !(opcode is .Binary) { return 1002 }
     if data.len != FRAME_BYTES { return 1003 }
     if s.pending.len() >= MAX_PCM { return 1013 }
+    // Room for a second of audio, so the usual batch is never copied to grow.
+    if s.pending.len() == 0 { s.pending.reserve(PCM_PER_SECOND) }
     s.pending.push_bytes(data)
     0
 }
