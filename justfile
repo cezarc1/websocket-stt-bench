@@ -1,5 +1,8 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
+# Rattle's server needs a patch to run under Rosetta: see docker/rattle.Dockerfile.
+export ROSETTA := if os() == "macos" { "1" } else { "0" }
+
 default:
     @just --list
 
@@ -244,7 +247,7 @@ ocaml-epoll-test:
 
 # Build the Rattle gateway's image, which runs its unit tests.
 rattle-build:
-    docker build --platform linux/amd64 -t stt-rattle:local -f docker/rattle.Dockerfile .
+    docker build --platform linux/amd64 --build-arg ROSETTA -t stt-rattle:local -f docker/rattle.Dockerfile .
 
 # Check the proof of services/rattle/core, and that it refuses broken versions (~10 min cold).
 rattle-proof:

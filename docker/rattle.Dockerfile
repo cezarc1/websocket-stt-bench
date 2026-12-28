@@ -39,8 +39,11 @@ RUN mkdir -p /src/rattle/rattle/build \
   && rm /src/compiler.tar.zst
 
 COPY --chown=dev:dev services/rattle/patches /src/patches
-RUN cd /src/rattle-async && git apply /src/patches/rattle-async-epoll-delete.patch /src/patches/rattle-async-skip-empty-read.patch \
-  && cd /src/rattle-h2 && git apply /src/patches/rattle-h2-no-self-wake.patch
+RUN cd /src/rattle-async && git apply /src/patches/rattle-async-skip-empty-read.patch
+# Rosetta crashes on the way that rattle-async stops watching a socket. The patch for that breaks rattle-async's proof, so
+# only a build that has to run on a Mac may set this. The justfile does.
+ARG ROSETTA="0"
+RUN if [ "$ROSETTA" = 1 ]; then cd /src/rattle-async && git apply /src/patches/rosetta-epoll-delete.patch; fi
 
 WORKDIR /src/gateway
 COPY --chown=dev:dev services/rattle/MODULE.bazel services/rattle/MODULE.bazel.lock services/rattle/.bazelrc services/rattle/.bazelversion ./

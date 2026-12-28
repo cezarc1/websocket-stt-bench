@@ -119,6 +119,7 @@ x-rattle-build: &rattle-build
   platforms: ["linux/amd64"]
   args:
     DEBIAN_RUNTIME_IMAGE: "debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
+    ROSETTA: "${ROSETTA:-0}"
 
 # FLUSH_INTERVAL_MS: gateway-to-inference batch cadence. Clients still upload
 # 20 ms PCM frames immediately, but gateways flush larger per-session batches
