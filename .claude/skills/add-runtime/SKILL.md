@@ -33,14 +33,14 @@ the playbook is the program.
   "confirmed"; never claim a runtime feature you didn't exercise (prove a
   negative result instead); record what needed human help.
 - **Conformance is a hard gate** — never measure capacity before
-  `just conformance` is green.
+  `just conformance <server>` is green.
 - **Deliver the Agent Build Log** (autonomy/debuggability) — it is a
   first-class result alongside perf/LOC, not optional.
 
 ## Quickref
 
 - Local gate: `just <runtime>-check`; aggregate: `just check`
-- Conformance: `just compose-build && just conformance`
+- Conformance: `just conformance <server>` (builds only that server)
 - Image (cluster): `gh workflow run images.yml --ref <branch>` **[ASK]**
 - Sweep: `SVC=.. PORT=.. LABEL=..-1vcpu-2gib scripts/bench/ladder.sh <s…>`
 - Graph: edit `RUNTIMES` in `analysis/stt_analysis/comparison_chart_gen.py`,

@@ -30,4 +30,4 @@ Result files: `results/homelab/v2/` under `review-fixes-edge` and `review-fixes`
 ## Running it
 
 - Unit tests on the stock compiler, in Docker: `just ocaml-epoll-test`
-- Protocol conformance: `just conformance` (service `ocaml-epoll-single`, port 9300)
+- Protocol conformance: `just conformance ocaml-epoll` (service `ocaml-epoll-single`, port 9300)

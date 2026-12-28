@@ -10,8 +10,8 @@ the others, and recording the result honestly. Inspired by Karpathy's
 The output for a new runtime is three artifacts, in priority order:
 
 1. A gateway that is an **exact black box** — indistinguishable from every other
-   gateway through the shared WebSocket protocol (`just conformance` is the
-   judge).
+   gateway through the shared WebSocket protocol (`just conformance
+   <server>` is the judge).
 2. A **comparable capacity number** (sessions/vCPU at 1 and 2 vCPU) produced by
    the *identical* measurement methodology as every other runtime.
 3. An **Agent Build Log** — how much autonomous debugging the runtime needed.
@@ -147,8 +147,10 @@ Kubernetes cluster + the methodology above; homelab specifics are Appendix A.
 
 ### Phase 2 — Conformance (hard gate)
 
-1. `just compose-build` then `just conformance`. Add your service to the
-   `conformance` recipe's compose list and `--service <name>=ws://<name>:<port>/ws/stt`.
+1. `just conformance <server>`, which builds and tests only that server. It finds
+   the server from its `<server>-single` service in `docker-compose.yml`, so the
+   recipe needs no edit. The other servers don't need rebuilding unless you
+   changed something they share (then `just conformance-all`).
 2. All seven cases must pass: partial schema+golden, multi-frame golden,
    invalid-start→1002 (non-JSON, wrong `type`, binary first), invalid-frame→1003
    (0/639/641/10 bytes), flush cadence with per-partial value + seq-continuity
@@ -163,7 +165,7 @@ Kubernetes cluster + the methodology above; homelab specifics are Appendix A.
 2. Aim for the bar "would a senior engineer in this language sign off on it":
    tight modules, narrow interfaces, illegal states unrepresentable where the
    language allows, no fake abstraction, no comment bloat.
-3. Re-run the full local gate (`just <runtime>-check`, `just conformance`).
+3. Re-run the full local gate (`just <runtime>-check`, `just conformance <server>`).
    The cleanup must not regress conformance. Add a regression test for any real
    bug the round uncovered.
 
@@ -246,7 +248,7 @@ The README shows the vCPU, concurrency, code size and scaling charts.
 - [ ] `services/<runtime>/` gateway; `just <runtime>-check` green
 - [ ] Wired into `versions.lock.toml`, `doctor.sh`, `docker-compose.yml`,
       `docker/`, Helm `values.yaml`, `images.yml`, `just check` aggregate
-- [ ] `just conformance` green (all 7 cases)
+- [ ] `just conformance <server>` green (all 7 cases)
 - [ ] `/simplify` round done; re-verified no regression
 - [ ] CI image job `success`; deployed; 50-session smoke `err=0`
 - [ ] 1-vCPU bracket `confirmed ↔ borderline ↔ first-solid-fail`
