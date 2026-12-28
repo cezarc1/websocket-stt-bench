@@ -99,22 +99,28 @@ priv fn Client.buffered(mut c: Client, now: u64, interval: u64) {
     c.head = move data
 }
 
+// A masked, unfragmented binary message of exactly 640 bytes, then the 4-byte key.
+priv const AUDIO_HEADER: [u8; 4] = [0x82u8, 0xfeu8, 0x02u8, 0x80u8]
+priv const AUDIO_FRAME: u64 = 8 + FRAME_BYTES
+
 // Returns how many bytes were used. The rest is the start of a frame.
 // Vein moves its whole buffer after every frame, so a server that falls behind
 // reads more at once, pays more per frame, and never catches up. Whole audio
-// frames are decoded in place instead. Vein gets everything else, one frame at a time.
+// frames are unmasked in place instead. Vein gets everything else, one frame at a time.
 priv fn Client.frames(mut c: Client, data: [u8], now: u64, interval: u64) -> u64 {
     let at: u64 = 0
     while at < data.len && !c.closing {
         let rest = data[at..data.len]
+        if rest.len >= AUDIO_FRAME && rest[0..4] == AUDIO_HEADER && c.audio.started && !c.fragmented {
+            at += AUDIO_FRAME
+            let code = c.audio.accept_masked(rest[4..8], rest[8..AUDIO_FRAME])
+            if code != 0 { c.stop(code, now) }
+            continue
+        }
         match http.ws_decode_frame(rest, MAX_MESSAGE) {
             .Incomplete => break,
             .Frame { frame, consumed } => {
                 at += consumed
-                if frame.opcode == 2 && frame.fin && frame.masked && !c.fragmented {
-                    c.accept(.Binary, frame.payload.view_of(), now, interval)
-                    continue
-                }
                 if frame.opcode < 8 { c.fragmented = !frame.fin }
                 c.other(rest[0..consumed], now, interval)
             },

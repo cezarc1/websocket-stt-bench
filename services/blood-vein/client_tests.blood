@@ -44,6 +44,7 @@ test "frames cut at any byte give the same audio as whole ones" {
     http.ws_encode_frame_into(mut buf, true, 1, b"{\"type\":\"start\"}", mask)
     for n in 0..5u8 {
         let pcm: [u8; 640] = [n; 640]
+        pcm[1] = 200u8 + n
         http.ws_encode_frame_into(mut buf, true, 2, pcm, mask)
     }
     for size in [1u64, 3u64, 647u64, 648u64, 649u64, 1300u64, 65536u64] {
@@ -57,7 +58,8 @@ test "frames cut at any byte give the same audio as whole ones" {
         }
         assert !c.closing && c.head.len() == 0 && c.audio.pending.len() == 5 * FRAME_BYTES
         for n in 0..5u64 {
-            assert c.audio.pending[n * 640].to_u64() == n && c.audio.pending[n * 640 + 639].to_u64() == n
+            assert c.audio.pending[n * 640].to_u64() == n && c.audio.pending[n * 640 + 1].to_u64() == 200 + n
+                && c.audio.pending[n * 640 + 639].to_u64() == n
         }
     }
 }

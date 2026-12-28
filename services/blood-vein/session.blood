@@ -30,10 +30,27 @@ fn Session.accept(mut s: Session, opcode: vein.ws.Opcode, data: [u8], now: u64, 
     }
     if !(opcode is .Binary) { return 1002 }
     if data.len != FRAME_BYTES { return 1003 }
-    if s.pending.len() >= MAX_PCM { return 1013 }
+    if !s.make_room() { return 1013 }
+    s.pending.push_bytes(data)
+    0
+}
+
+priv fn Session.make_room(mut s: Session) -> bool {
+    if s.pending.len() >= MAX_PCM { return false }
     // Room for a second of audio, so the usual batch is never copied to grow.
     if s.pending.len() == 0 { s.pending.reserve(PCM_PER_SECOND) }
-    s.pending.push_bytes(data)
+    true
+}
+
+// Same as `accept` for one audio frame that is still masked. It is unmasked
+// straight into the buffer, which saves an allocation and a copy per frame.
+fn Session.accept_masked(mut s: Session, key: [u8], data: [u8]) -> u16 {
+    if !s.make_room() { return 1013 }
+    let pad: [u8; 128] = [0u8; 128]
+    for i in 0..128u64 { pad[i] = key[i & 3] }
+    let _ = s.pending.write_spare_u8(FRAME_BYTES, |mut w: std.bytes.SpareWriter| -> () {
+        for i in 0..FRAME_BYTES / 128 { w.push_xor(data[i * 128..i * 128 + 128], pad) }
+    })
     0
 }
 

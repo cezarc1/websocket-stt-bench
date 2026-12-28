@@ -1751,3 +1751,16 @@ Ran: `blood-fair` (`8091586`, sha256:9a00a170), campaign `blood-1vcpu-fair`, 8 a
 - CPU at a healthy 1,000 clients, local: 32.7% → 28.4% from decoding audio in place, → 26.8% from sizing the audio buffer up front and skipping empty flushes. About 73% of what remains is the kernel.
 
 Next, queued: `blood-cursor`. Prediction: confirmed 11,500–13,000 (60%), and past the limit latency climbs without mass closes (80%).
+
+### 2026-12-28 06:50 — Blood, 1 vCPU: 10,300 → 12,800, and what stops it now is recovery
+
+Ran: `blood-cursor` (`eae380d`, sha256:24fc3fc3), campaign `blood-1vcpu-cursor`, 10 attempts. In-cluster conformance passed first.
+
+- Confirmed 12,800 (newest p50 / p95 152–154 / 192–197 ms, 1.0 cores, about 550 MiB peak). Inside the prediction. Two attempts, one at 12,600 and one at 12,800, were INVALID for loadgen send lag (14.8 and 15.7 ms against a 10 ms limit) and were repeated.
+- First fail 12,900. The gateway was OOM-killed there and at 13,800. I predicted that latency would climb without mass closes past the limit. Latency climbed, then the kernel killed the process, so that half was wrong.
+- Both failures start the same way. The server is steady (13,800 at 157 ms) until second 6, when the loadgen's own send lag jumps from 4 to 26–33 ms. Replies then fall from about 13,800 to 2,000 a second over some 15 s. So the ceiling is where the server can no longer catch up after a hiccup, not where steady latency crosses a gate. The hiccup came from the harness, so 12,800 may be a little low. The verdict is still FAIL because the gateway restarted.
+- A 1 GB pod can't hold much of a backlog: 12,900 clients send about 413 MB of audio a second.
+- Reproduced the shape locally by pausing the gateway container for 1 s at its CPU limit. The backlogged profile has no single villain. Memory copies are the biggest user-space item (about 17%).
+- Fix: unmask audio straight into the session's buffer. Healthy load: no difference (26.4–28.0% CPU across four runs). After a 1 s pause at the limit, 3,000 clients: 62,314 replies against 48,063 at 0.28 CPUs, 59,132 against 48,538 at 0.24. One run each.
+
+Next, queued: `blood-direct`. Prediction: confirmed 12,800–13,800 (60%), still ended by a failed recovery (70%).
