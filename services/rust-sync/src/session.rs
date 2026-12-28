@@ -16,6 +16,7 @@ use crate::edge::ShortReadStream;
 use crate::http::{self, Route};
 use crate::inference::InferError;
 use crate::protocol::{ERROR_TYPE, ErrorMessage, InferResponse, PARTIAL_TYPE, PartialMessage};
+use crate::socket::Socket;
 
 pub enum Outcome {
     Keep,
@@ -31,7 +32,7 @@ pub enum Tick {
 /// Holds several 646-byte frames; tungstenite zero-fills the spare capacity before every read.
 const READ_BUFFER_BYTES: usize = 4096;
 
-type Ws = WebSocket<ShortReadStream<TcpStream>>;
+type Ws = WebSocket<ShortReadStream<Socket>>;
 
 pub fn ws_token(id: usize) -> Token {
     Token(id)
@@ -263,7 +264,7 @@ impl Conn {
             let _ = reg.deregister(s);
         }
         if let Some(ws) = self.ws.as_mut() {
-            let _ = reg.deregister(ws.get_mut().get_mut());
+            let _ = reg.deregister(&mut ws.get_mut().get_mut().0);
         }
     }
 
@@ -277,7 +278,7 @@ impl Conn {
                 let _ = reg.reregister(&mut stream, ws_token(self.id), Interest::READABLE);
                 let config = WebSocketConfig::default().read_buffer_size(READ_BUFFER_BYTES);
                 self.ws = Some(WebSocket::from_raw_socket(
-                    ShortReadStream::new(stream),
+                    ShortReadStream::new(Socket(stream)),
                     Role::Server,
                     Some(config),
                 ));
@@ -295,7 +296,7 @@ impl Conn {
                 if self.ws_writable {
                     self.ws_writable = false;
                     let _ = reg.reregister(
-                        ws.get_mut().get_mut(),
+                        &mut ws.get_mut().get_mut().0,
                         ws_token(self.id),
                         Interest::READABLE,
                     );
@@ -306,7 +307,7 @@ impl Conn {
                 if !self.ws_writable {
                     self.ws_writable = true;
                     let _ = reg.reregister(
-                        ws.get_mut().get_mut(),
+                        &mut ws.get_mut().get_mut().0,
                         ws_token(self.id),
                         Interest::READABLE | Interest::WRITABLE,
                     );

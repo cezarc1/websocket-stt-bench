@@ -8,6 +8,7 @@ mod inference;
 mod protocol;
 mod server;
 mod session;
+mod socket;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener as StdListener, ToSocketAddrs};
