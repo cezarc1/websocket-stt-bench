@@ -1930,3 +1930,29 @@ Results of what was still running in the 21:25 entry above.
 - **Suspect 3, `const_eval`.** *Predicts: as many `read` calls per frame, and a difference spread over code that the repair didn't touch.*
 - *My guess: suspect 1 shows in the count (65%), and explains at least half of the difference in CPU per frame (45%).*
 - **Test:** if the rule says that `rattle-hc-2` is slower, `profile_server.sh` on both images at 5,000 streams, in one turn. It has a profiler attached, so it is no evidence of capacity.
+
+### 2026-12-28 09:33 — Rattle: the repair costs speed, change 1 still helps, and the session rules show no cost
+
+- **Runs:** all 36 are valid, 9 per version. None was repeated or dropped. This applies the rule of the 04:27 entry.
+- **Newest p95 in ms** (limit 350; F = the run failed):
+
+| Turn, load | `rattle-first` | `rattle-hc-1` | `rattle-hc-2` | `rattle-hc-3` |
+|---|---|---|---|---|
+| 1, 5,000 | 474 F | 190 | 339 | 192 |
+| 1, 5,100 | 495 F | 313 | 366 F | 364 F |
+| 1, 5,200 | 555 F | 352 F | 453 F | 409 F |
+| 2, 5,000 | 461 F | 239 | 366 F | 212 |
+| 2, 5,100 | 490 F | 296 | 388 F | 439 F |
+| 2, 5,200 | 576 F | 351 F | 453 F | 453 F |
+| 3, 5,000 | 412 F | 303 | 279 | 233 |
+| 3, 5,100 | 506 F | 333 | 416 F | 385 F |
+| 3, 5,200 | 579 F | 352 F | 453 F | 490 F |
+
+- **(1) `rattle-hc-2` is slower than `rattle-hc-1`:** worse in 8 of 9 pairs, by 101 ms at the median. Predicted at 55%. That is just enough for the rule. The one pair the other way is at 5,000 in turn 3.
+- **(2) `rattle-first` is slower than `rattle-hc-2`:** worse in 9 of 9, by 123 ms at the median. Predicted at 85%. So change 1 helps in its proved form too, though the gain of 200 streams was too small for the hill climb's rule.
+- **(3) `rattle-hc-2` and `rattle-hc-3` can't be told apart:** `rattle-hc-2` is worse in 7 of 9. Predicted at 80%. This finds no cost of the session rules, and doesn't show that there is none.
+- **`rattle-hc-1` failed all three runs at 5,200** (351 to 352 ms, limit 350), the load its search had confirmed with two passes. It passed all three at 5,100. Its 5,200 is right at the edge.
+- **What it doesn't say:** why. The two images also differ in `const_eval` and the Rosetta patch.
+- **Next:** the profile described in the entry before this one.
+- **Not eligible for publication:** pods from outside the benchmark were on the node in every run.
+- **Source:** `results/homelab/v2/rattle-ab-t{1,2,3}-*` (local).
