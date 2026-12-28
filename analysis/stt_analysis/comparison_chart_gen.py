@@ -52,12 +52,14 @@ PYTHON_FT = f"{PYTHON}t free-threaded"
 PYTHON_GIL = f"{PYTHON} GIL"
 ELIXIR_PHOENIX = "Elixir 1.19.5 / Phoenix"
 BLOOD_VEIN = "Blood 0.0.25 / Vein"
+RATTLE_ASYNC = "Rattle / rattle-async"
 
 # (name, sessions at 1 vCPU, sessions at 2 vCPU or None, LoC,
 #  label dx_pts, dy_pts, horizontal alignment)
 # 1 vCPU: edges after the 2026-12-17 review fixes, Rust / Tokio after its session
 # loop was rewritten on 12-19 (image lean-only), Rust / mio after its copies were
-# removed on 12-28 (image exp3-direct), Blood on 12-28 (image blood-loops) (co-located, pinned homelab,
+# removed on 12-28 (image exp3-direct), Blood on 12-28 (image blood-loops),
+# Rattle on 12-28 (image rattle-hc-4) (co-located, pinned homelab,
 # harness v2, load generator connecting by Service IP; docs/research/LOG.md).
 # Confirmed = passed twice with a fail one step above; PASSED_ONCE below marks
 # the rest. Five servers are shown at a changed deployment setting, see
@@ -76,6 +78,7 @@ RUNTIMES: list[tuple[str, int, int | None, int, int, int, str]] = [
     (TYPESCRIPT_BUN, 5900, None, 932, 10, 0, "left"),
     (OCAML_ASYNC, 5900, None, 1039, 0, 17, "center"),
     (GO_HTTP, 5700, 6900, 802, 10, 0, "left"),
+    (RATTLE_ASYNC, 4900, None, 939, -10, 0, "right"),
     (JAVA_HELIDON, 3700, 7200, 1013, -10, 0, "right"),
     (SCALA_PEKKO, 2000, 2800, 846, 10, 2, "left"),
     (PYTHON_FT, 1700, 3000, 597, 12, 0, "left"),
@@ -178,7 +181,7 @@ LABEL_OFFSET = {1: (6, -13), 2: (0, -15), 4: (0, 9)}
 # on virtual threads. Both Python builds use the same asyncio tasks.
 CUSTOM_LOOPS = {RUST_MIO, BLOOD_VEIN, OCAML, OXCAML}
 CALLBACKS = {CPP_UWS, TYPESCRIPT_BUN}
-ASYNC_TASKS = {RUST_TOKIO, OCAML_ASYNC, OXCAML_ASYNC, PYTHON_FT, PYTHON_GIL}
+ASYNC_TASKS = {RUST_TOKIO, OCAML_ASYNC, OXCAML_ASYNC, RATTLE_ASYNC, PYTHON_FT, PYTHON_GIL}
 LIGHTWEIGHT_THREADS = {GO_HTTP, JAVA_HELIDON}
 ACTORS = {SCALA_PEKKO, ELIXIR_PHOENIX}
 EVENT_LOOP = CUSTOM_LOOPS | CALLBACKS
@@ -201,7 +204,7 @@ SESSION_MODELS = [
 # Classify the gateway's session code in the benchmark builds. The JVM,
 # Bun's JavaScriptCore and the BEAM all have JITs. CPython uses reference
 # counting and a cycle collector, even when the I/O server is native code.
-AOT_NO_GC = {BLOOD_VEIN, CPP_UWS, RUST_MIO, RUST_TOKIO}
+AOT_NO_GC = {BLOOD_VEIN, CPP_UWS, RATTLE_ASYNC, RUST_MIO, RUST_TOKIO}
 AOT_GC = {GO_HTTP, OXCAML, OCAML, OXCAML_ASYNC, OCAML_ASYNC}
 JIT_GC = {TYPESCRIPT_BUN, JAVA_HELIDON, SCALA_PEKKO, ELIXIR_PHOENIX}
 INTERPRETED_GC = {PYTHON_FT, PYTHON_GIL}

@@ -30,7 +30,7 @@ The [build pins](../versions.lock.toml) include Clang 21.1.8 for C++23 and Erlan
 How to read it:
 
 - "How it is written" is the strategy, not the runtime. On Linux every server here ends up on epoll. What differs is whether the server's own code runs as callbacks on the event loop, or a runtime such as Tokio, OCaml's Async or Go's scheduler runs tasks, goroutines, threads or actors on top of it.
-- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Blood on 12-28; Rattle on 12-28, and it isn't in the charts), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
+- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Blood on 12-28; Rattle on 12-28), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
 - Unless marked "≥", each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
 - "≥" rows are lower bounds: above about 12,500 sessions the load generator, not the server, ends the measurement.
 - Rust on `mio` holds less on 2 vCPU than on 1. At 2 vCPU it fails on [short bursts of errors](../services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1) with CPU to spare.
@@ -140,9 +140,9 @@ Counted by [`scripts/loc_count.py`](../scripts/loc_count.py), run on the current
 | Go 1.26.10 / `net/http` | 802 | 802 | 7 |
 | Scala 3.3.7 / Pekko | 846 | 846 | 10 |
 | TypeScript 6.0.3 / Bun 1.3.13 | 932 | 932 | 7 |
+| Rattle | 939 | 1,081 | 9 |
 | OxCaml 5.2.0+ox, epoll | 980 | 2,113 | 25 |
 | OCaml 5.4.1, epoll | 985 | 2,118 | 26 |
-| Rattle | 939 | 1,081 | 9 |
 | Java 25.0.3+9 / Helidon Níma | 1,013 | 1,013 | 17 |
 | OCaml 5.4.1 / Async | 1,039 | 1,572 | 29 |
 | Rust 1.95.0 / `mio` (two threads) | 1,197 | 1,697 | 15 |
