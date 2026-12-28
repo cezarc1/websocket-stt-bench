@@ -1,5 +1,6 @@
 //! Two-thread mio gateway: a WebSocket epoll loop (thread A) and a dedicated inference loop (thread B).
 
+mod audio;
 mod config;
 mod edge;
 mod http;
