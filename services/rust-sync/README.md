@@ -2,10 +2,12 @@
 
 One thread handles WebSocket connections and a second sends audio to the inference server. Both run their own event loops. See the [benchmark notes](BENCHMARK.md) for results.
 
-## To do
+## How audio moves through it
 
-- [ ] Try skipping the two full-batch copies. Verify correctness with `just conformance rust-sync`, then compare CPU time per frame at the same load and sustained connections on one vCPU.
+We copy each 640-byte frame [into the client's batch](src/session.rs). When the batch is ready, the buffer itself goes to the inference thread and comes back with the result, so nothing is copied or allocated per batch. The buffer keeps [free space in front of the audio](src/audio.rs) for the HTTP head, so the request goes out in one write. If the connection resets, the retry sends the same buffer again.
 
-We [copy each 640-byte frame into a batch](src/session.rs#L154). Once the batch is ready, we [copy it for the inference thread](src/server.rs#L160) and [copy it again into the HTTP request](src/inference/slot.rs#L85).
+At 10K connections that's 320 MB/s of copying, down from 960 MB/s when each batch was copied twice more.
 
-At 10K connections that's 1,920 bytes copied per frame, or 960 MB/s. Skipping the last two copies would save 640 MB/s of copying. We haven't measured the effect on CPU time, memory bandwidth or capacity.
+Client sockets are read with [a direct system call](src/socket.rs), the only `unsafe` code here. In a process with two threads, glibc's `recv` runs a locked instruction on every call, and that was 6.7% of the CPU samples at 11,000 connections.
+
+The published limit was measured before these changes. A new measurement is under way.
