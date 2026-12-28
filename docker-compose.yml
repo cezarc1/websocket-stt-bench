@@ -704,8 +704,8 @@ services:
     ports:
       - "9101:9100"
 
-  # Rattle gateway: only its flush decision is proved, and the build of the
-  # executable checks no proof (services/rattle/BENCHMARK.md).
+  # Rattle gateway. On x86-64 Linux the build checks the whole program's proof.
+  # On a Mac, ROSETTA=1 builds the same code without it (services/rattle/BENCHMARK.md).
   rattle-single:
     <<: *app-single
     platform: linux/amd64

@@ -1708,7 +1708,7 @@ Owner asked for a repo a human can read, with the detail kept for agents. Nothin
 
 - **Question:** can an agent write this gateway in a language it has never seen, and does formal verification help to get it right? Rattle is Anthropic's Rust-like language with a proof checker, published 2026-12-17.
 - **Expected:** not recorded.
-- **Ran:** one agent (Opus 5.6, no prior knowledge of Rattle) built `services/rattle`, uncommitted on the branch `worktree-rattle-gateway`. Everything was local on an Apple Silicon Mac, with the gateway in `linux/amd64` containers under Rosetta. The proof covers `core`, which decides when to send: 74 of about 988 lines of production code, plus 67 lines of specs and proofs. The rest, libraries included, is built without checking proofs.
+- **Ran:** one agent (no prior knowledge of Rattle) built `services/rattle`, uncommitted on the branch `worktree-rattle-gateway`. Everything was local on an Apple Silicon Mac, with the gateway in `linux/amd64` containers under Rosetta. The proof covers `core`, which decides when to send: 74 of about 988 lines of production code, plus 67 lines of specs and proofs. The rest, libraries included, is built without checking proofs.
 - **Happened:** first conformance pass 39 minutes after the start (19:55 → 20:34), and the core's proof was accepted at 20:37. The human gave two approvals and no debugging help. The checker accepts the core and refuses seven versions broken on purpose.
 
 | Problem | Found by | Could a proof have caught it? |

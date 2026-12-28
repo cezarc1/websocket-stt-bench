@@ -77,7 +77,7 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 
 ## Agent Build Log
 
-2026-12-27, times in EST. Built by Claude (Opus 5.6), which knew nothing of Rattle before: the language was published after its training data ends.
+2026-12-27, times in EST. Built by Claude, which knew nothing of Rattle before: the language was published after its training data ends.
 
 | | |
 |---|---|

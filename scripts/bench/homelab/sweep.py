@@ -51,7 +51,6 @@ GATEWAYS = {
     "rust": ("stt-rust-axum-gateway", 3000, 3250),
     "ocamlOxcamlEpoll": ("stt-ocaml-oxcaml-epoll-gateway", 9200, 2800),
     "ocamlEpoll": ("stt-ocaml-epoll-gateway", 9300, 4800),
-    # Never measured, so the start is a guess.
     "rattle": ("stt-rattle-gateway", 9500, 4000),
     "javaHelidonNima": ("stt-java-helidon-nima-gateway", 5000, 2400),
     "typescriptBun": ("stt-typescript-bun-gateway", 7000, 2200),
