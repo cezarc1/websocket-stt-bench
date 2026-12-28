@@ -2,15 +2,17 @@
 
 One task per session on [rattle-async](https://github.com/by77er/rattle-async), HTTP/2 to the inference server. It passes conformance on an Apple Silicon Mac under emulation and on the x86-64 bench node. **First working version, untuned: 4,800 streams at 1 vCPU** (two passes; 4,900 fails), bounded by the server. Details: `docs/research/LOG.md`, 2026-12-27 22:54.
 
-| Directory | What it does | Proved |
-|---|---|---|
-| `core/` | Decides when a request starts and which frames it takes | yes |
-| `protocol/` | Handshake, WebSocket messages, JSON, timer and replies, without IO | no, unit tests |
-| `gateway/` | Sockets, clock and HTTP/2 | no, tests over real sockets |
+| Directory | Lines | What it does | No undefined behavior | Does what it should |
+|---|---|---|---|---|
+| `core/` | 74 | Decides when a request starts and which frames it takes | proved | proved |
+| `protocol/` | 606 | Handshake, WebSocket messages, JSON, timer and replies, without IO | proved | unit tests |
+| `gateway/` | 308 | Sockets, clock and HTTP/2 | proved | tests over real sockets |
 
 ## What is proved
 
-For every sequence of calls to `Flight` in [core/src/lib.rt](core/src/lib.rt):
+**The whole program has no undefined behavior,** such as memory corruption, for any input and any schedule of its threads. Rattle checks this of our code and the libraries together, down to the executable. The image's build runs the check and fails if it doesn't pass. The check needed no change to our code: it had been switched off, and Rattle's stock tactic answers the two goals that were left ([gateway/proofs/Lib.antt](gateway/proofs/Lib.antt)). It says nothing about what the program does. `main` promises nothing more, so a server that panics, hangs or sends nonsense would pass too.
+
+**What `core` does.** For every sequence of calls to `Flight` in [core/src/lib.rt](core/src/lib.rt):
 
 - After it gives out a batch, it gives out no other until `finish` is called (`NeverTwo`).
 - Each batch begins right after the last frame that was sent, so no frame is skipped or sent twice (`NoGaps`).
@@ -18,14 +20,22 @@ For every sequence of calls to `Flight` in [core/src/lib.rt](core/src/lib.rt):
 
 The statements are in [core/specs/Flights.antt](core/specs/Flights.antt). `tests/mutants.sh` breaks the code in seven ways, and the proof refuses each.
 
-**It doesn't prove that the gateway never overlaps requests.** `finish` takes its caller's word that the request is over. That `session.rt` calls it only then, sends the frames that the batch names, and keeps the 1,000 ms grid is tested, not proved. So are WebSocket, JSON and HTTP/2. The executable is built with `proved = False`, and its build checks no proof.
+## What is only tested
+
+- **That the gateway never overlaps requests.** `finish` takes its caller's word that the request is over. That `session.rt` calls it only then, and that a request has the frames that its batch names.
+- The 1,000 ms grid, and that every session goes on: that it answers, never hangs and never panics.
+- What WebSocket, JSON, HTTP and the replies say. The libraries prove more of their own parts than we rely on in any statement of ours.
 
 ## What is trusted
 
-- **The compiler binary, which is also what checks the proof.** Rattle publishes none, and says that a bootstrap takes four to six hours. This one is a third party's build of the pinned commit, from [rattle-bench](https://github.com/CS21B043/rattle-bench). It isn't signed. The archive's checksum is pinned. At least five other people report the same `rattle` executable (`f33002fb…`) from their own bootstraps, but we didn't bootstrap it ourselves.
-- **For the proof:** also twelve modules of Rattle's standard library that upstream hasn't proved. Rattle makes some checks only for a whole proved program, and this is a library, so those don't run.
-- **For the gateway:** also rattle-async, rattle-h2, rattle-transport and RattleWire's `wire-core`, whose own proofs we didn't check.
-- **On a Mac only, one more patched line** in rattle-async, for a bug in Rosetta. To stop watching a socket, Linux ignores the last argument of `epoll_ctl`, so Rattle leaves it unset, but Rosetta reads it as a pointer and crashes. [The patch](patches/rosetta-epoll-delete.patch) breaks the contract of the wrapper it calls, so rattle-async's own proof refuses it. The `justfile` applies it on a Mac. Images for real x86-64 don't have it. The untuned baseline and `rattle-hc-1` still did.
+- **The compiler binary, which is also what checks the proofs.** Rattle publishes none, and says that a bootstrap takes four to six hours. This one is a third party's build of the pinned commit, from [rattle-bench](https://github.com/CS21B043/rattle-bench). It isn't signed. The archive's checksum is pinned. At least five other people report the same `rattle` executable (`f33002fb…`) from their own bootstraps, but we didn't bootstrap it ourselves.
+- **Rattle's own trusted base:** its proof checker, the step from source to its intermediate code, its standard library's contracts, and its models of x86-64 and Linux. Its [threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) lists known holes, and says to expect more bugs.
+- **What the libraries assume,** which matters for losing no event, and not for memory safety: rattle-async's list about `epoll`, threads and how its pieces are put together (its `SPEC.md`), and that nobody forgets to wake a waiting HTTP/2 request.
+
+## Patches to the libraries
+
+- **[Skip the read that finds nothing](patches/rattle-async-skip-empty-read.patch),** in every image since `rattle-hc-1`. After a TCP read that doesn't fill its buffer, rattle-async waits for the next event before it reads again. It rests on one more assumption about Linux (E13 in the library's `SPEC.md`). That a read is skipped only when it may be is tested in the library's `tests/edges`, and not proved. The first version, in `rattle-hc-1`, was refused by the library's proof. This one is accepted.
+- **[Rosetta](patches/rosetta-epoll-delete.patch),** on a Mac only. To stop watching a socket, Linux ignores the last argument of `epoll_ctl`, so Rattle leaves it unset, but Rosetta reads it as a pointer and crashes. The patch breaks the contract of the wrapper it calls, so rattle-async's proof refuses it. The `justfile` applies it on a Mac, and **what runs on a Mac is the same code built with no proof**. The untuned baseline and `rattle-hc-1` had it too.
 
 ## Behavior that the contract leaves open
 
@@ -41,9 +51,9 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 
 | Command | What it does |
 |---|---|
-| `just rattle-build` | Unit tests and the image |
+| `just rattle-build` | Unit tests and the image. On x86-64 Linux, also the check of the whole program |
 | `just rattle-test` | Edge cases over sockets, then conformance three times, with the real simulator |
-| `just rattle-proof` | The proof, and the seven broken versions |
+| `just rattle-proof` | The proofs of each library and of `core`, and the seven broken versions |
 | `just conformance rattle` | Conformance in Compose |
 
 `just rattle-proof` takes 10 to 15 minutes the first time. Keep about 15 GB of Docker's disk free for it, and don't build the OxCaml images at the same time on a small disk. `just check` doesn't include these.
@@ -77,7 +87,7 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 
 **Remaining gaps**
 
-- It hasn't run without the rattle-async patch on real x86-64, where the patch shouldn't be needed.
+- No test counts system calls, so nothing would notice if the skipped read came back. The library's own edge tests were run by hand, and no step here runs them.
 - It uses its whole vCPU even at 1,400 streams, because in rattle-h2 a request that waits for its response keeps waking itself. At the edge that costs only about 5%.
 - No measurement at 2 vCPU, and none of memory under load. Idle memory is about 260 MiB under Rosetta and about 1 MiB on the node.
 - Nobody here has bootstrapped the compiler.

@@ -2,7 +2,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "stt_protocol",
-    proved = False,
     visibility = ["//visibility:public"],
     deps = [
         "//core:stt_core",

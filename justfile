@@ -251,7 +251,7 @@ rattle-build:
 
 # Check the proof of services/rattle/core, and that it refuses broken versions (~10 min cold).
 rattle-proof:
-    docker build --platform linux/amd64 --target proof -t stt-rattle-proof:local -f docker/rattle.Dockerfile .
+    docker build --platform linux/amd64 --target proof --build-arg ROSETTA=0 -t stt-rattle-proof:local -f docker/rattle.Dockerfile .
 
 # Edge cases over sockets and conformance, against the real simulator. Needs cargo and Python 3.10+ here.
 rattle-test: rattle-build

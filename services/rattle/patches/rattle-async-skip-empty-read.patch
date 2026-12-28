@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index ea3c108..49ec8f3 100644
+index ea3c108..086b222 100644
 --- a/README.md
 +++ b/README.md
 @@ -96,7 +96,7 @@ runtime checks.
@@ -7,12 +7,12 @@ index ea3c108..49ec8f3 100644
  | A sleep or a timeout is due at the time of the call and its duration, or at the end of time | **Proved** | `deadline` in `core/src/ticks.rt` | That Linux's clock goes on, and that the timer is set to it, which is plain from `time.rt` and tested |
  | Bytes that pass through a `Pipe` come out once and in order, however often a step is dropped, and its count of them is right | **Proved** of every history of the real contracts of its count | `WhatWentOutCameIn` in `core/specs/Transits.antt`, `runtime/src/pipe.rt` | That Linux moves as many bytes as it says, and in order (F) |
 -| Nobody waits for a socket without having cleared its old news first | **Proved** | `Cleared` in `runtime/src/net.rt`, which only `clear` makes | That the code looks in between, which is plain from it |
-+| Nobody waits for a socket without having cleared its old news first | **Proved** | `Cleared` in `runtime/src/cleared.rt`, which only `now` makes | That the code looks in between, which is plain from it |
++| Nobody waits for a socket without having cleared its old news first | **Proved** | `Cleared` in `runtime/src/cleared.rt`, which only `now` makes | That the code looks in between, which is plain from it. After a TCP read that took all there was, also E13 in [SPEC.md](SPEC.md), and that `has_read` keeps a `Cleared` only then, which is tested in `tests/edges` |
  | Permits, tokens, intervals, sets of tasks, broadcasts, `spawn_any` and the reader of lines each do what [SPEC.md](SPEC.md#what-each-part-of-the-kit-promises) says | **Proved** of each step | `core/src/{permits,flag,ticks,group,cast,reply,ahead}.rt` | That who has an `Owed` or a `Givers` calls the wakers in it, and that a few `Drop`s give back what they had, which is plain from the code, and tested |
  | `epoll` and `splice` do what the runtime assumes | Tested against the kernel | `tests/kernel` | – |
  | No memory leak: after each round of the stress test, as many blocks are live as after the first | Tested, by a counting allocator in the test | `tests/stress` | – |
 diff --git a/SPEC.md b/SPEC.md
-index b232686..7766e0b 100644
+index b232686..58916a3 100644
 --- a/SPEC.md
 +++ b/SPEC.md
 @@ -73,7 +73,7 @@ The poll proof alone makes no claim about these, nor about which value a destruc
@@ -28,7 +28,7 @@ index b232686..7766e0b 100644
  | E10 | Events that don't fit in the buffer are reported by the next waits |
  | E11 | A new connection is news to its listener, whether or not older ones wait. To the socket that connects, so is success and refusal: it can write then |
  | E12 | A signal is news to a descriptor for signals. [tests/signals](tests/signals/run.sh) tests this one, through the runtime |
-+| E13 | A TCP read that takes less than it may has left nothing, and what comes later is news, unless an end, an error or urgent bytes were reported, with `EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR` or `EPOLLPRI`. [tests/edges](tests/edges/src/main.rt) tests this one, through the runtime |
++| E13 | A TCP read that takes less than it may has left nothing, and what comes later is news, unless an end, an error or urgent bytes were reported, with `EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR` or `EPOLLPRI`. This is for a socket that only the runtime reads: it isn't true of one whose urgent byte someone takes with `MSG_OOB`, or that has kernel TLS. [tests/edges](tests/edges/src/main.rt) tests this one, through the runtime |
  
  **B. Linux's threads.** Its scheduler is fair in the sense of promise 6. `Thread::unpark` ends the thread's `park`, or its next one, and `Condvar` wakes whoever listened before the notice. Both are the library's, which proves that they are safe, and only tests that they wake.
  

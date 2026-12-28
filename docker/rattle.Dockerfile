@@ -1,7 +1,8 @@
 # The Rattle gateway. Only x86-64 Linux can build or run it.
 #
 # Everything but Debian's packages comes in by commit or checksum, and the steps that compile, test or prove have no network.
-# `--target proof` checks the proof of services/rattle/core, which the image itself doesn't need.
+# An image for real x86-64 is built only if Rattle's check of the whole program passes. `--target proof` checks each
+# library alone, with a clearer error, and that the proof of services/rattle/core refuses broken versions.
 ARG DEBIAN_RUNTIME_IMAGE="debian:12-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3"
 
 FROM ${DEBIAN_RUNTIME_IMAGE} AS toolchain
@@ -53,20 +54,27 @@ RUN echo 'startup --output_user_root=/cache/bazel' > ~/.bazelrc \
     @rattle_h2//server:rattle_h2 @rattlewire//wire-core:wire_core \
   && bazel shutdown
 
-# About 10 minutes on a laptop, nearly all of it for Rattle's own library.
+# Checks everything that has a proof, from nothing: Rattle warns that its checker has accepted false statements from old
+# files. The patched libraries come first, so that a patch that breaks one of their proofs fails here.
 FROM toolchain AS proof
 RUN --network=none bazel build @rattle//library/std
+RUN --network=none bazel build @rattle_async//core:async_core @rattle_async//kit:async_kit @rattle_async//runtime:rattle_async
+RUN --network=none bazel build @rattle_h2//core:h2_core @rattle_h2//server:rattle_h2 \
+  @rattlewire//wire-core:wire_core @rattle_transport//transport:rattle_transport
 COPY --chown=dev:dev services/rattle/core ./core/
 COPY --chown=dev:dev services/rattle/tests/mutants.sh ./tests/
 RUN --network=none bazel build //core:stt_core
 RUN --network=none tests/mutants.sh bazel
 
+# The image's executable is the one that the check of the whole program gives, unless this is for a Mac.
 FROM toolchain AS build
+ARG ROSETTA="0"
 COPY --chown=dev:dev services/rattle/core ./core/
 COPY --chown=dev:dev services/rattle/protocol ./protocol/
 COPY --chown=dev:dev services/rattle/gateway ./gateway/
-RUN --network=none bazel test --test_output=errors //protocol:protocol_test && bazel build //gateway \
-  && cp bazel-bin/gateway/gateway /src/stt-rattle
+RUN --network=none if [ "$ROSETTA" = 1 ]; then target=gateway_unproved; else target=gateway; fi \
+  && bazel test --test_output=errors //protocol:protocol_test && bazel build "//gateway:$target" \
+  && cp "bazel-bin/gateway/$target" /src/stt-rattle
 
 FROM ${DEBIAN_RUNTIME_IMAGE}
 COPY --from=build /src/stt-rattle /usr/local/bin/stt-rattle
