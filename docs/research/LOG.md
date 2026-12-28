@@ -1825,3 +1825,9 @@ Results of what was still running in the 21:25 entry above.
 - **Review:** an agent that didn't write it accepted it, and found no sign that it keys on the workload. In the first version it had reproduced two bugs: bytes behind TCP urgent data waited for the next event, and a read into an empty buffer hung. Both are fixed and tested. Neither was ever measured or published.
 - **Checks:** 16 socket tests, conformance in Compose and on the node, and rattle-async's own edge tests with 5 kinds of new ones. A version without the memory for closed sockets fails them, as does the first version.
 - **Source:** `results/homelab/v2/rattle-hc-1` (local).
+
+### 2026-12-28 00:14 — Rattle, change 2: the prediction restated against the new best
+
+- **Change:** in rattle-h2, a waker that is replaced or not needed is dropped and not called (`services/rattle/patches/rattle-h2-no-self-wake.patch`). Library test: a request that is polled ten times before its response has come calls its waker 0 times, and is woken when it comes. The original fails it.
+- **Review:** accepted. One behavior differs: if several tasks wait for the same request's cancel at once, only the last that asked is woken. The gateway doesn't use this, and the patch documents it.
+- *Prediction, as before: 100 to 250 more streams, so now 5,300 to 5,450, and CPU at 1,400 under 45%.* To count as a capacity gain it has to beat 5,200 by more than 200, so 5,500 or more in steps of 100.

@@ -1,0 +1,307 @@
+diff --git a/server/src/mailbox.rt b/server/src/mailbox.rt
+index 55a6f0c..3d7c264 100644
+--- a/server/src/mailbox.rt
++++ b/server/src/mailbox.rt
+@@ -275,12 +275,11 @@ impl State {
+         output
+     }
+ 
+-    /// Keeps the waker of the driving task, unless there is something to send. It gives back the one it had.
++    /// Keeps the waker of the driving task, in place of the one it had. It says whether there is nothing to send.
+     #[total]
+     #[never_panics]
+     pub(crate) fn wait_for_output(&mut self, waker: Waker, wakers: &mut Wakers) -> bool {
+-        wakers.take(&mut self.driver);
+-        self.driver = Some(waker);
++        wakers.keep(&mut self.driver, waker);
+         self.core.output_len() == 0
+     }
+ 
+@@ -374,13 +373,13 @@ impl State {
+         ensures over { self.old.is_over ≡ true → result ≡ Closed }
+     {
+         if self.is_over || !self.core.takes_requests() {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             return Begun::Closed;
+         }
+         if !self.has_place() {
+             return Begun::Queued(self.openers.wait(ticket, waker, wakers));
+         }
+-        wakers.add(waker);
++        wakers.discard(waker);
+         let Some(stream) = self.core.open(fields, ends) else {
+             return Begun::Wrong;
+         };
+@@ -409,28 +408,27 @@ impl State {
+         ensures { Heads stream result self.old.boxes.list self.new.boxes.list }
+     {
+         let Some(mut one) = self.boxes.take(stream) else {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             return Head::Never(CANCEL);
+         };
+         let head = match one.head.take() {
+             Some(fields) => {
+-                wakers.add(waker);
++                wakers.discard(waker);
+                 // It may have ended since, with more after the head.
+                 let ends = one.has_ended && one.body.is_empty() && one.trailers.is_none();
+                 Head::Came { fields, ends }
+             }
+             None => match one.reset {
+                 Some(code) => {
+-                    wakers.add(waker);
++                    wakers.discard(waker);
+                     Head::Never(code)
+                 }
+                 None if one.is_answered => {
+-                    wakers.add(waker);
++                    wakers.discard(waker);
+                     Head::Never(CANCEL)
+                 }
+                 None => {
+-                    wakers.take(&mut one.reader);
+-                    one.reader = Some(waker);
++                    wakers.keep(&mut one.reader, waker);
+                     Head::Waits
+                 }
+             },
+@@ -448,24 +446,23 @@ impl State {
+         ensures { Reads stream result self.old.boxes.list self.new.boxes.list }
+     {
+         let Some(mut one) = self.boxes.take(stream) else {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             return Part::Cut(CANCEL);
+         };
+         let part = if one.body.len() > 0 {
+             let body = std::mem::take(&mut one.body);
+             self.core.consumed(stream, body.len());
+             wakers.take(&mut self.driver);
+-            wakers.add(waker);
++            wakers.discard(waker);
+             Part::Taken(body)
+         } else if one.has_ended {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             Part::End
+         } else if let Some(code) = one.reset {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             Part::Cut(code)
+         } else {
+-            wakers.take(&mut one.reader);
+-            one.reader = Some(waker);
++            wakers.keep(&mut one.reader, waker);
+             Part::Empty
+         };
+         self.boxes.put(one);
+@@ -536,27 +533,26 @@ impl State {
+         if self.core.output_len() < MOST_OUTPUT {
+             match self.core.send_data(stream, data, ends) {
+                 None => {
+-                    wakers.add(waker);
++                    wakers.discard(waker);
+                     return Sent::Refused(self.reset_code(stream));
+                 }
+                 Some(count) if count > 0 || data.len() == 0 => {
+                     wakers.take(&mut self.driver);
+-                    wakers.add(waker);
++                    wakers.discard(waker);
+                     self.wake_opener(wakers);
+                     return Sent::Count(count);
+                 }
+                 Some(_) => {}
+             }
+         } else if !self.core.is_open(stream) {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             return Sent::Refused(self.reset_code(stream));
+         }
+         let Some(mut one) = self.boxes.take(stream) else {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             return Sent::Refused(CANCEL);
+         };
+-        wakers.take(&mut one.writer);
+-        one.writer = Some(waker);
++        wakers.keep(&mut one.writer, waker);
+         self.boxes.put(one);
+         Sent::Later
+     }
+@@ -568,15 +564,14 @@ impl State {
+         ensures { OnlyBox stream self.old.boxes.list self.new.boxes.list }
+     {
+         let Some(mut one) = self.boxes.take(stream) else {
+-            wakers.add(waker);
++            wakers.discard(waker);
+             return Some(CANCEL);
+         };
+         let reset = one.reset;
+         if reset.is_none() {
+-            wakers.take(&mut one.canceler);
+-            one.canceler = Some(waker);
++            wakers.keep(&mut one.canceler, waker);
+         } else {
+-            wakers.add(waker);
++            wakers.discard(waker);
+         }
+         self.boxes.put(one);
+         reset
+diff --git a/server/src/openers.rt b/server/src/openers.rt
+index 413f67c..b589868 100644
+--- a/server/src/openers.rt
++++ b/server/src/openers.rt
+@@ -34,7 +34,7 @@ impl Openers {
+             let mut place = 0;
+             while place < self.list.len() {
+                 if self.list[place].ticket == ticket {
+-                    wakers.add(std::mem::replace(&mut self.list[place].waker, waker));
++                    wakers.discard(std::mem::replace(&mut self.list[place].waker, waker));
+                     return ticket;
+                 }
+                 place += 1;
+diff --git a/server/src/request.rt b/server/src/request.rt
+index a2af201..ad28c76 100644
+--- a/server/src/request.rt
++++ b/server/src/request.rt
+@@ -194,7 +194,8 @@ impl Response {
+         Ok(())
+     }
+ 
+-    /// Waits until the other end gives the request up, or the connection is over.
++    /// Waits until the other end gives the request up, or the connection is over. If several tasks wait at once, only the
++    /// last one that asked is woken.
+     #[partial]
+     #[unconfined]
+     pub async fn canceled(&self) -> Reset {
+@@ -270,7 +271,8 @@ impl BodyWriter {
+         self.writer.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.reset(stream, code, wakers) });
+     }
+ 
+-    /// Waits until the other end gives the request up, or the connection is over.
++    /// Waits until the other end gives the request up, or the connection is over. If several tasks wait at once, only the
++    /// last one that asked is woken.
+     #[partial]
+     #[unconfined]
+     pub async fn canceled(&self) -> Reset {
+diff --git a/server/src/wakers.rt b/server/src/wakers.rt
+index dd1d6c1..3bcf6ff 100644
+--- a/server/src/wakers.rt
++++ b/server/src/wakers.rt
+@@ -7,13 +7,15 @@ use std::vec::Vec;
+ #[derive(Drop)]
+ pub(crate) struct Wakers {
+     list: Vec<Waker>,
++    /// Dropped once the lock is free, since that may end a task.
++    unused: Vec<Waker>,
+ }
+ 
+ impl Wakers {
+     #[total]
+     #[never_panics]
+     pub(crate) fn new() -> Wakers {
+-        Wakers { list: Vec::new() }
++        Wakers { list: Vec::new(), unused: Vec::new() }
+     }
+ 
+     #[total]
+@@ -33,6 +35,23 @@ impl Wakers {
+         }
+     }
+ 
++    /// For the waker of the task that is running, when it has nothing to wait for. Woken, it would be polled again at once.
++    #[total]
++    #[never_panics]
++    pub(crate) fn discard(&mut self, waker: Waker) {
++        self.unused.push(waker);
++    }
++
++    /// Keeps the waker there. The one it replaces isn't woken: only the last one that asked is.
++    #[total]
++    #[never_panics]
++    pub(crate) fn keep(&mut self, place: &mut Option<Waker>, waker: Waker) {
++        if let Some(old) = place.take() {
++            self.unused.push(old);
++        }
++        *place = Some(waker);
++    }
++
+     #[partial]
+     #[unconfined]
+     pub(crate) fn wake(self) {
+diff --git a/tests/both/src/main.rt b/tests/both/src/main.rt
+index ef30767..6c978aa 100644
+--- a/tests/both/src/main.rt
++++ b/tests/both/src/main.rt
+@@ -4,7 +4,11 @@
+ 
+ use rattle_h2::client::{self, Answer, NotSent, Requests};
+ use rattle_h2::{Body, Error, Field, Reset};
++use std::future::Future;
+ use std::println;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::task::{Context, Wake, Waker};
+ use std::thread::{self, JoinHandle};
+ use std::time::Duration;
+ use std::vec::Vec;
+@@ -75,6 +79,34 @@ fn echo(requests: &Requests, length: usize, seed: usize) {
+     assert!(trailers == 2, "the trailers are gone");
+ }
+ 
++/// Counts how often it is called.
++#[derive(Drop)]
++struct Calls(AtomicU32);
++
++impl Wake for Calls {
++    fn wake(self: Arc<Self>) {
++        self.0.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++/// A request that is polled again and again before its response has come wakes nobody, and is woken when it comes.
++#[partial]
++#[unconfined]
++fn rests(requests: &Requests) {
++    let answer = run(requests.send_empty(&request(b"GET", b"/slow"))).expect("not sent");
++    let calls = Arc::new(Calls(AtomicU32::new(0)));
++    let waker = Waker::from(calls.clone());
++    let mut context = Context::from_waker(&waker);
++    let mut response = std::pin::pin!(answer.response());
++    for _ in 0..10 {
++        assert!(response.as_mut().poll(&mut context).is_pending(), "an answer too soon");
++    }
++    assert!(calls.0.load(Ordering::SeqCst) == 0, "a request that waits wakes itself");
++    thread::sleep(Duration::from_millis(3000));
++    assert!(calls.0.load(Ordering::SeqCst) > 0, "nobody was told of the answer");
++    assert!(response.as_mut().poll(&mut context).is_ready(), "no answer");
++}
++
+ #[unconfined]
+ fn main() {
+     let port: u16 = std::env::args().nth(1).unwrap().parse().unwrap();
+@@ -114,6 +146,9 @@ fn main() {
+     }
+     println!("ok 230 requests where 100 may be open, and {given_up} more gave up in the queue");
+ 
++    rests(&requests);
++    println!("ok a request rests while it waits");
++
+     for time in 0..60 {
+         let answer = run(requests.send_empty(&request(b"GET", b"/large"))).expect("not sent");
+         if time % 2 == 0 {
+diff --git a/tests/mutations.py b/tests/mutations.py
+index 7aee2e4..1d306a6 100755
+--- a/tests/mutations.py
++++ b/tests/mutations.py
+@@ -113,7 +113,7 @@ MUTATIONS = [
+     ("the end of a body is lost", STATE, "            one.body.extend_from_slice(&bytes);\n            one.has_ended = ends;\n", "            one.body.extend_from_slice(&bytes);\n"),
+     ("bytes are read twice", STATE, "std::mem::take(&mut one.body)", "one.body.clone()"),
+     ("a body is given back before it is read", STATE, "            one.has_ended = ends;\n            wakers", "            one.has_ended = ends;\n            self.core.consumed(stream, bytes.len());\n            wakers"),
+-    ("a waker is dropped under the lock", STATE, "        wakers.take(&mut one.writer);\n        one.writer = Some(waker);", "        one.writer = Some(waker);"),
++    ("a waker is dropped under the lock", "server/src/wakers.rt", "        if let Some(old) = place.take() {\n            self.unused.push(old);\n        }\n", ""),
+     ("a request may wait on a connection that is over", STATE, "        self.core.close(code);\n", ""),
+     ("one request isn't told of the end", BOXES, "        if one.reset.is_none() {\n            one.reset = Some(code);\n        }\n", ""),
+     ("more input is taken than there is", "server/src/drive.rt", "            self.used += used;", "            self.used += used + 1;"),
