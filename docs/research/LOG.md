@@ -1881,3 +1881,9 @@ Results of what was still running in the 21:25 entry above.
 - **Checked so far** in a container on a Mac, against the proof variant of the libraries: `core`, `protocol` and the whole server accepted, unit tests, 16 socket tests, conformance three times. The build of `rattle-hc-3` on the node is the check from clean sources.
 - **`rattle-hc-3`:** this change on top of `rattle-hc-2`. *Prediction: the same capacity within 100 streams (80%).* No copy or allocation was added to the path of the audio. It isn't meant as a gain.
 - **Source:** `services/rattle/protocol/specs/`, `services/rattle/protocol/proofs/`, `services/rattle/tests/mutants.sh`.
+
+### 2026-12-28 02:33 — Rattle, change 2: back with its proof, and the prediction for `rattle-hc-4`
+
+- **Change:** as logged at 00:14, in the version that rattle-h2's own proof accepts. The only difference is a contract on `keep`, so the code that runs is the same.
+- **It stacks on `rattle-hc-3`** (the session proofs), so it is compared with that one, or with the best before it if that is higher.
+- *Prediction: 0 to 200 more streams than the best so far (65%), so probably no capacity gain under the rule of more than 200. CPU at 1,400 streams falls from 100% to under 45% (80%).* If only the second comes true, it is kept and reported as a repaired defect.

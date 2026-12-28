@@ -278,7 +278,7 @@ rust = "nightly-2026-08-15"
 [rattle.dependencies]
 rattlewire = "3600c892e5b8a398b624a0a30703167dcc5c8652"
 rattle_async = "b3e9dbb2e6fc472162be2df2112baa20f6716a5a" # with rattle-async-skip-empty-read.patch in services/rattle/patches, and on a Mac also rosetta-epoll-delete.patch
-rattle_h2 = "b1a559c449aa892f3f2f8d2b3c90b0bc77afbf9d"
+rattle_h2 = "b1a559c449aa892f3f2f8d2b3c90b0bc77afbf9d" # with rattle-h2-no-self-wake.patch in services/rattle/patches
 rattle_transport = "ae14c39e2d4f3d3bde0e6ab04fcce929b25b9eb4"
 
 [containers.rattle]
