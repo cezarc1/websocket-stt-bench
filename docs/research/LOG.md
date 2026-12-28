@@ -1956,3 +1956,15 @@ Results of what was still running in the 21:25 entry above.
 - **Next:** the profile described in the entry before this one.
 - **Not eligible for publication:** pods from outside the benchmark were on the node in every run.
 - **Source:** `results/homelab/v2/rattle-ab-t{1,2,3}-*` (local).
+
+### 2026-12-28 09:49 — Rattle: the profile finds two small costs in the repair, and no large one
+
+- **Runs:** `profile_server.sh` on `rattle-hc-1` and `rattle-hc-2` at 5,000 streams, one after the other in one turn, one profile each. A profiler was attached, so this is no evidence of capacity.
+- **`read` calls per audio frame at full load:** 1.004 in `rattle-hc-1` (4 slices, 1.001 to 1.006) and 1.030 in `rattle-hc-2` (5 slices, 1.026 to 1.034). So there are more, as suspect 1 says, but by 0.026. **I had predicted 0.05 or more, so that prediction missed.** `read` takes about 44% of the core here, so the extra calls cost at most about 1.2% of it, and probably less, since a read that finds nothing is cheaper.
+- **The lock:** `clear`, `has_read` and the lock around the token take about 0.7% of the core in `rattle-hc-2` and don't show in `rattle-hc-1`. So suspect 2 is there too, and is small.
+- **`const_eval`:** can't be told from noise with one profile each.
+- **Not answered:** whether the token explains half of the difference in CPU per frame. **The test couldn't show it.** Both versions use the whole core at any load, because waiting requests wake themselves (change 2), so CPU per frame isn't a measure of work here. I should have seen that before the run.
+- **Reading, not shown:** `rattle-hc-2` behaves at 5,100 about as `rattle-hc-1` does somewhat above 5,200, a few percent of load. Two costs that add up to 1 or 2% explain part of that, and this doesn't show what the rest is.
+- **A fix for the token exists on paper.** `Direction::wait` is proved to leave a ready side as it was, so the token could stay until the next `clear` and not be used up by a wait. Not built: it is worth about 1% at most, under the rule's 200 streams.
+- **Next:** `rattle-hc-4` (change 2), which stops the self-waking. It should also remove polls that lose the token. Its prediction stands, and it is compared with `rattle-hc-3`, the best with its proof.
+- **Source:** `results/homelab/profile/rattle-hc-{1,2}-profile-5000` (local).
