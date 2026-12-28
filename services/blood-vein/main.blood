@@ -10,6 +10,8 @@ struct Server {
     clients: std.SlotMap<Client> = std.SlotMap.new(),
     pool: Vec<Model>,
     cursor: u64 = 0,
+    // Where the next tick starts looking, counting down.
+    resume: u64 = 0,
     cfg: Config,
     scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
@@ -32,7 +34,8 @@ fn Server.settle(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
     if !all[i].flush(mut s.poll) { s.drop_client(i) }
 }
 
-// The last client moves into the gap, so index loops must run backwards.
+// The last client moves into the gap, so index loops must run backwards. A tick
+// that wraps around can miss the moved client. The next one finds it 10 ms later.
 fn Server.drop_client(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let key = s.clients.keys_view()[i]
     if s.clients.remove(key) is .Some(c) { c.socket.close(mut s.poll) }
@@ -59,9 +62,14 @@ fn Server.deliver(mut s: Server, move replies: Vec<Reply>, now: u64) needs { std
 
 // The poll timeout is independent of frame arrivals. Monotonic deadlines
 // keep each connection on its own schedule even after a missed tick.
+// When streams run out, the next tick starts at the first client that went
+// without. A fixed order would starve the same clients until they overflow.
 fn Server.tick(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    let i = s.clients.len()
-    while i > 0 {
+    let i = s.resume
+    let full = false
+    for _ in 0..s.clients.len() {
+        if i == 0 || i > s.clients.len() { i = s.clients.len() }
+        if i == 0 { break }
         i -= 1
         let current = s.clients.values_view()[i]
         let waiting = current.closing || !current.audio.started
@@ -73,8 +81,14 @@ fn Server.tick(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
         }
         // Every stream is busy. Keep the audio and the original deadline, so the
         // wait shows up as lateness and the next pass tries again.
-        let slot = if current.audio.wants_stream() { pick(s.pool, mut s.cursor) } else { Slot.Down }
-        if slot is .Busy { continue }
+        let wants = current.audio.wants_stream()
+        if wants && full { continue }
+        let slot = if wants { pick(s.pool, mut s.cursor) } else { Slot.Down }
+        if slot is .Busy {
+            full = true
+            s.resume = i + 1
+            continue
+        }
         let key = s.clients.keys_view()[i]
         let all = s.clients.values_mut()
         if all[i].audio.due(now, s.cfg.interval) is .Some(batch) {

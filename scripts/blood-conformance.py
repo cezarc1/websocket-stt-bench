@@ -9,13 +9,13 @@ from types import SimpleNamespace
 from bench import local_attempt
 
 
-def run(delay, script=None):
+def run(delay, script=None, clients=16):
     binaries = Path("target/debug")
     cfg = SimpleNamespace(
         bin_dir=binaries,
         gateway_cmd=(
             "PORT={port} INFERENCE_URL={inference_url} CPU_PASSES=4 "
-            f"MODEL_DELAY_MS={delay} "
+            f"MODEL_DELAY_MS={delay} INFERENCE_HTTP_CLIENTS={clients} "
             "FLUSH_INTERVAL_MS=1000 FLUSH_PHASE_JITTER_MS=0 target/debug/stt-blood"
         ),
         gateway_port=None,
@@ -62,3 +62,4 @@ if __name__ == "__main__":
     run(75)
     run(1500, "slow-model.mjs")
     run(1500, "adversarial.mjs")
+    run(1500, "overload.mjs", clients=1)
