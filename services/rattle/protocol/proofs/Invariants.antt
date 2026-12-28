@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.stt_protocol.crate.given use session-impl-Session-read_input-given
+from Rattle.stt_protocol.specs.Rules use Quiet
+
+-- While it reads its input, a session only hears frames.
+abbrev pub session-impl-Session-read_input {𝓁} : session-impl-Session-read_input-given {𝓁, _}
+session-impl-Session-read_input = record { loop-at = λ now. Quiet now.args.self.old now.self.old now.now }

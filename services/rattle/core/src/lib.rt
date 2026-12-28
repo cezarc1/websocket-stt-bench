@@ -1,0 +1,149 @@
+//! Keeps a session's audio, and decides when it goes to inference and which frames go. It does no IO.
+//!
+//! `specs/Flights.antt` states what holds for every sequence of calls.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::mem;
+
+ghost { from Rattle.stt_core.specs.Flights use Moves, ends, hears, skips, starts };
+
+/// 20 seconds of audio. The simulator refuses bodies above 2 MiB, or 3,276 frames.
+pub const MOST_FRAMES: u64 = 1000;
+
+pub const FRAME_BYTES: usize = 640;
+const USUAL_BATCH_BYTES: usize = 50 * FRAME_BYTES;
+
+/// The first and last frame of one request. Frames are numbered from 1.
+#[derive(Clone, Copy, Drop)]
+pub struct Batch {
+    pub oldest: u64,
+    pub newest: u64,
+}
+
+/// One request: its frames' numbers, and their audio. Only `Flight::tick` makes one, and it can't be copied. Until it is
+/// given back with `over`, no other begins.
+#[derive(Drop)]
+pub struct Request {
+    batch: Batch,
+    audio: Vec<u8>,
+}
+
+/// A request that is over, with its outcome. Only `Request::over` makes one.
+#[derive(Drop)]
+pub struct Finished<T> {
+    outcome: T,
+}
+
+impl Request {
+    pub fn batch(&self) -> Batch
+        ensures { result ≡ self.now.batch }
+    {
+        self.batch
+    }
+
+    pub fn audio(&self) -> &[u8]
+        ensures { result.now ≡ self.now.audio }
+    {
+        &self.audio
+    }
+
+    /// Call this only when the exchange with the server has ended. The proof takes the caller's word.
+    pub fn over<T>(self, outcome: T) -> Finished<T> {
+        Finished { outcome }
+    }
+}
+
+#[derive(Drop)]
+pub struct Flight {
+    pending: bool,
+    sent: u64,
+    heard: u64,
+    /// The frames that no request has taken yet, end to end.
+    audio: Vec<u8>,
+    ghost bounded: { (sent ≤ heard) × (heard ≤ sent + 1000) },
+    ghost whole: { length audio + 640 * sent ≡ 640 * heard },
+}
+
+impl Flight {
+    pub fn new() -> Flight
+        ensures { (result.pending ≡ false) × (result.sent ≡ 0) × (result.heard ≡ 0) × (result.audio ≡ []) }
+    {
+        Flight { pending: false, sent: 0, heard: 0, audio: Vec::new() }
+    }
+
+    pub fn is_pending(&self) -> bool
+        ensures { result ≡ self.now.pending }
+    {
+        self.pending
+    }
+
+    /// Whether one more frame fits. A session stops reading while none does.
+    pub fn has_room(&self) -> bool
+        ensures {
+            elim result [
+                | true ↦ (self.now.heard < self.now.sent + 1000) × (self.now.heard + 1 < 2 ^ 64)
+                | false ↦ (self.now.heard ≡ self.now.sent + 1000) ⊎ (self.now.heard + 1 ≡ 2 ^ 64)
+            ]
+        }
+    {
+        self.heard - self.sent < MOST_FRAMES && self.heard < u64::MAX
+    }
+
+    /// How many frames wait for the next request.
+    pub fn waiting(&self) -> u64
+        ensures { result ≡ self.now.heard - self.now.sent }
+    {
+        self.heard - self.sent
+    }
+
+    /// Keeps a frame, or refuses it if it has the wrong size or there is no room.
+    pub fn hear(&mut self, frame: &[u8]) -> bool
+        ensures step {
+            elim result [
+                | true ↦ Moves (hears frame.now) self.old self.new
+                | false ↦ Moves skips self.old self.new
+                    × ((length frame.now ≢ 640) ⊎ (self.old.heard ≡ self.old.sent + 1000) ⊎ (self.old.heard + 1 ≡ 2 ^ 64))
+            ]
+        }
+    {
+        if frame.len() != FRAME_BYTES || !self.has_room() {
+            return false;
+        }
+        if self.audio.is_empty() {
+            self.audio.reserve(USUAL_BATCH_BYTES);
+        }
+        self.audio.extend_from_slice(frame);
+        self.heard += 1;
+        true
+    }
+
+    /// A flush is due. This gives a request to send if there is audio and no request is pending.
+    pub fn tick(&mut self) -> Option<Request>
+        ensures step {
+            elim result [
+                | Some request ↦
+                    Moves (starts request.batch.oldest request.batch.newest request.audio) self.old self.new
+                | None ↦ Moves skips self.old self.new × ((self.old.pending ≡ true) ⊎ (self.old.sent ≡ self.old.heard))
+            ]
+        }
+    {
+        if self.pending || self.sent == self.heard {
+            return None;
+        }
+        let batch = Batch { oldest: self.sent + 1, newest: self.heard };
+        let audio = mem::replace(&mut self.audio, Vec::new());
+        self.pending = true;
+        self.sent = self.heard;
+        Some(Request { batch, audio })
+    }
+
+    /// The pending request was answered, or failed. This gives its outcome.
+    pub fn finish<T>(&mut self, finished: Finished<T>) -> T
+        ensures step { Moves ends self.old self.new }
+    {
+        self.pending = false;
+        finished.outcome
+    }
+}

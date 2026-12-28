@@ -7,11 +7,14 @@ Rules, the same for every gateway:
   * Only source files under services/<gateway>/ that git tracks, or would track
     (new files not yet added, minus anything .gitignore excludes), are counted.
   * Test code is excluded: test directories, `_test.go`, `*.test.ts`, and Rust
-    `#[cfg(test)] mod ... { }` blocks inside production files.
+    `#[cfg(test)] mod ... { }` blocks inside production files, and Rattle's
+    `tests.rt`.
   * A line counts if it still has a non-blank character after comments and
     documentation are removed. Documentation means comments, Python docstrings
     and Elixir `@moduledoc` / `@doc` / `@typedoc` strings.
   * Interface files (.mli, .hpp) and C stubs are production code and count.
+  * Rattle's specs and proofs in files of their own (.antt) are not counted.
+    Contracts written inside its source files are.
   * Build files, config files, lockfiles and vendored code are not counted.
   * A gateway that builds another gateway's source unchanged (SHARED) is
     counted as that source plus its own files.
@@ -48,7 +51,8 @@ C_LIKE = {".rs", ".go", ".ts", ".java", ".scala", ".cpp", ".hpp", ".h", ".c", ".
 OCAML = {".ml", ".mli"}
 ELIXIR = {".ex"}
 PYTHON = {".py"}
-SOURCE = C_LIKE | OCAML | ELIXIR | PYTHON
+RATTLE = {".rt"}
+SOURCE = C_LIKE | RATTLE | OCAML | ELIXIR | PYTHON
 
 # service -> (display name, production roots relative to the service directory)
 SERVICES = {
@@ -65,6 +69,7 @@ SERVICES = {
     "ocaml-oxcaml-epoll": ("oxcaml-epoll", ["lib", "linux", "bin"]),
     "ocaml-epoll": ("ocaml-epoll (stock OCaml)", ["compat"]),
     "cpp23-uwebsockets": ("C++23", ["src"]),
+    "rattle": ("Rattle", ["core/src", "protocol/src", "gateway/src"]),
 }
 
 # service -> category -> files, as paths relative to the service directory
@@ -91,6 +96,9 @@ INFRA = {
             "lib/outbuf",
             "linux/conn_io",
         ],
+    },
+    "rattle": {
+        "json": ["protocol/src/json"],
     },
     "rust-sync": {
         "http": ["src/http", "src/inference/slot", "src/inference/pool"],
@@ -287,7 +295,7 @@ def code_lines(path: str, src: str) -> int:
     ext = PurePosixPath(path).suffix
     if ext in PYTHON:
         return python_code_lines(src)
-    if ext in C_LIKE:
+    if ext in C_LIKE | RATTLE:
         text = strip_c_like(src, ext)
         if ext == ".rs":
             text = drop_rust_test_modules(text)
@@ -306,6 +314,7 @@ def is_test(rel: str) -> bool:
         or name.endswith("_test.go")
         or ".test." in name
         or name.startswith("test_")
+        or name == "tests.rt"
     )
 
 

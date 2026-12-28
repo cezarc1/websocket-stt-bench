@@ -1,0 +1,110 @@
+//! What the inference server answers, and how a request can fail.
+
+use crate::json;
+
+pub struct Transcription {
+    /// The digits as the server wrote them, so that nothing is rounded on the way.
+    pub rms: String,
+    pub zero_crossings: u64,
+    pub checksum: u32,
+    pub samples: u64,
+    pub transcript: String,
+    pub audio_bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct Failure {
+    pub stage: &'static str,
+    pub kind: &'static str,
+    pub message: String,
+    pub status: Option<u16>,
+    pub retryable: bool,
+}
+
+impl Failure {
+    pub fn timeout() -> Failure {
+        Failure::request("timeout", "inference took too long")
+    }
+
+    pub fn connection(message: &str) -> Failure {
+        Failure::request("connection_reset", message)
+    }
+
+    fn request(kind: &'static str, message: &str) -> Failure {
+        Failure { stage: "inference_request", kind, message: message.to_string(), status: None, retryable: true }
+    }
+
+    fn status(status: u16) -> Failure {
+        Failure {
+            stage: "inference_request",
+            kind: if status == 429 { "http_429" } else { "http_5xx" },
+            message: format!("inference returned status {status}"),
+            status: Some(status),
+            retryable: status == 429 || (500..600).contains(&status),
+        }
+    }
+
+    pub(crate) fn unusable(message: &str) -> Failure {
+        Failure {
+            stage: "inference_response_parse",
+            kind: "parse_error",
+            message: message.to_string(),
+            status: Some(200),
+            retryable: false,
+        }
+    }
+}
+
+pub type Outcome = Result<Transcription, Failure>;
+
+/// Reads a whole response to a request that sent `sent` bytes of audio.
+pub fn read_response(status: u16, body: &[u8], sent: usize) -> Outcome {
+    if !(200..300).contains(&status) {
+        return Err(Failure::status(status));
+    }
+    let Some(result) = std::str::from_utf8(body).ok().and_then(parse) else {
+        return Err(Failure::unusable("inference response is not the expected JSON"));
+    };
+    if result.audio_bytes != sent as u64 {
+        return Err(Failure::unusable("inference response is for other audio"));
+    }
+    Ok(result)
+}
+
+/// Takes exactly the six fields, each once.
+fn parse(text: &str) -> Option<Transcription> {
+    let (mut rms, mut zero_crossings, mut checksum) = (None, None, None);
+    let (mut samples, mut transcript, mut audio_bytes) = (None, None, None);
+    json::object(text, |key, value| match key {
+        "rms" => {
+            let digits = value.number()?;
+            if !digits.parse::<f64>().ok()?.is_finite() {
+                return None;
+            }
+            set(&mut rms, digits.to_string())
+        }
+        "zero_crossings" => set(&mut zero_crossings, value.whole()?),
+        "checksum" => set(&mut checksum, u32::try_from(value.whole()?).ok()?),
+        "samples" => set(&mut samples, value.whole()?),
+        "transcript" => set(&mut transcript, value.string()?),
+        "audio_bytes" => set(&mut audio_bytes, value.whole()?),
+        _ => None,
+    })?;
+    Some(Transcription {
+        rms: rms?,
+        zero_crossings: zero_crossings?,
+        checksum: checksum?,
+        samples: samples?,
+        transcript: transcript?,
+        audio_bytes: audio_bytes?,
+    })
+}
+
+/// Refuses a second value.
+fn set<T>(place: &mut Option<T>, value: T) -> Option<()> {
+    if place.is_some() {
+        return None;
+    }
+    *place = Some(value);
+    Some(())
+}

@@ -1,0 +1,93 @@
+-- Both are by induction on the calls.
+from Rattle.stt_core.types use Flight
+from Rattle.stt_core.specs.Flights use Moves, ends, hears, starts
+from Rattle.stt_protocol.types use session-Session
+from Rattle.stt_protocol.specs.Rules use Fresh, Hears, Listens, Sends, Waits
+from Rattle.stt_protocol.specs.Sessions use
+    Call, Does, Exact, ExactlyItsFrames, OneAtATime, Run, WaitsForReply, joined, listens, replies, sends, waits
+from RattleGenerated.Prelude use List, [], length, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop, drop-append_of_le, drop-length, length-append
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+append-nil : (xs : List ℕ) → xs ++ [] ≡ xs
+append-nil [] = refl
+append-nil (x ∷ xs) = ap (λ rest. x ∷ rest) (append-nil xs)
+
+append-assoc : (xs ys zs : List ℕ) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append-assoc [] ys zs = refl
+append-assoc (x ∷ xs) ys zs = ap (λ rest. x ∷ rest) (append-assoc xs ys zs)
+
+-- Hearing keeps what is pending and what was sent.
+same : (frames : List (List ℕ)) (old new : Flight) → Hears frames old new
+    → (new.pending ≡ old.pending) × (new.sent ≡ old.sent)
+unfolding Hears
+same [] old new is = (grind only is, grind only is)
+same (frame ∷ later) old new (next, step, rest) =
+    let after = same later next new rest in (grind only (step, after), grind only (step, after))
+
+waited : (now : ℕ) (old new : session-Session) → Waits now old new → new.flight ≡ old.flight
+waited now old new did = grind only did
+
+one : (old new : session-Session) (later : List Call) → Run later old new → old.flight.pending ≡ true
+    → WaitsForReply later
+unfolding Run WaitsForReply
+one old new [] _ _ = tt
+one old new (listens now frames ∷ later) (next, (heard, _, _, _), rest) is =
+    one next new later rest (grind only (same frames old.flight next.flight heard, is))
+one old new (sends now request frames ∷ later) (next, (_, _, _, (_, step, _), _), rest) is = absurd (grind only (step, is))
+one old new (waits now ∷ later) (next, did, rest) is =
+    one next new later rest (grind only (waited now old next did, is))
+one old new (replies ∷ later) _ _ = tt
+
+pub one_at_a_time : OneAtATime
+unfolding Run
+one_at_a_time old new now request frames later (next, (_, _, _, (middle, step, heard), _), rest) =
+    one next new later rest (grind only (same frames middle next.flight heard, step))
+
+-- `kept` is the audio of every frame so far, and what waits is its end, from the last frame that was sent.
+abbrev Holds : Flight → List ℕ → Type 0
+Holds flight kept =
+    (length kept ≡ 640 * flight.heard) × (flight.sent ≤ flight.heard) × (flight.audio ≡ drop (640 * flight.sent) kept)
+
+hold : (frames : List (List ℕ)) (old new : Flight) (kept : List ℕ) → Hears frames old new → Holds old kept
+    → Holds new (kept ++ joined frames)
+unfolding Hears joined
+hold [] old new kept is holds =
+    subst (λ all. Holds new all) (sym (append-nil kept)) (subst (λ flight. Holds flight kept) (sym is) holds)
+hold (frame ∷ later) old new kept (next, step, rest) (long, fits, queue) =
+    let short : 640 * old.sent ≤ length kept = grind only (long, fits) in
+    let holds : Holds next (kept ++ frame) =
+        (grind only (step, long, length-append kept frame), grind only (step, fits),
+            grind only (step, queue, drop-append_of_le (640 * old.sent) kept frame short)) in
+    subst (λ all. Holds new all) (append-assoc kept frame (joined later)) (hold later next new (kept ++ frame) rest holds)
+
+exact : (calls : List Call) (old new : session-Session) (kept : List ℕ) → Run calls old new → Holds old.flight kept
+    → Exact kept old.flight.sent calls
+unfolding Run Exact
+exact [] old new kept _ _ = tt
+exact (listens now frames ∷ later) old new kept (next, (heard, _, _, _), rest) holds =
+    subst (λ sent. Exact (kept ++ joined frames) sent later) ((same frames old.flight next.flight heard).1)
+        (exact later next new (kept ++ joined frames) rest (hold frames old.flight next.flight kept heard holds))
+exact (sends now request frames ∷ later) old new kept (next, (_, _, _, (middle, step, heard), _), rest) (long, fits, queue) =
+    let newest = request.batch.newest in
+    let end : 640 * newest ≡ length kept = grind only (step, long) in
+    let none_left : drop (640 * newest) kept ≡ [] = ap (λ n. drop n kept) end ∙ drop-length kept in
+    let holds : Holds middle kept = (grind only (step, long), grind only step, grind only (step, none_left)) in
+    let begin : request.batch.oldest - 1 ≡ old.flight.sent = grind only step in
+    let sent : next.flight.sent ≡ newest = grind only (step, same frames middle next.flight heard) in
+    (grind only step, grind only step, end, grind only (step, queue, begin),
+        subst (λ n. Exact (kept ++ joined frames) n later) sent
+            (exact later next new (kept ++ joined frames) rest (hold frames middle next.flight kept heard holds)))
+exact (waits now ∷ later) old new kept (next, did, rest) holds =
+    let flight = waited now old next did in
+    subst (λ is. Exact kept is.sent later) flight
+        (exact later next new kept rest (subst (λ is. Holds is kept) (sym flight) holds))
+exact (replies ∷ later) old new kept (next, (step, _, _, _, _, _, _), rest) (long, fits, queue) =
+    let holds : Holds next.flight kept = (grind only (step, long), grind only (step, fits), grind only (step, queue)) in
+    let sent : next.flight.sent ≡ old.flight.sent = grind only step in
+    subst (λ n. Exact kept n later) sent (exact later next new kept rest holds)
+
+pub exactly_its_frames : ExactlyItsFrames
+exactly_its_frames settings phase start new calls (_, _, _, _, _, sent, heard, audio) run =
+    let holds : Holds start.flight [] = (grind only heard, grind only sent, grind only (sent, audio)) in
+    subst (λ n. Exact [] n calls) sent (exact calls start new [] run holds)

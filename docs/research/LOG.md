@@ -1704,6 +1704,98 @@ Owner asked for a repo a human can read, with the detail kept for agents. Nothin
 - Corrected: "fixing the load generator raised every number by 8–102%". That step also upgraded k3s (open surprise 2), so the README now cites the clean case instead: Bun, same image, 3,900 by name and 5,900 by address.
 - Corrected: "a second vCPU never gave 2×" is limited to the seven servers with a measured edge at both sizes; Rust/mio and C++ are lower bounds at 2 vCPU.
 
+### 2026-12-27 21:25 — A gateway in Rattle, with a proved core: the proof found none of the real bugs (no capacity measurement)
+
+- **Question:** can an agent write this gateway in a language it has never seen, and does formal verification help to get it right? Rattle is Anthropic's Rust-like language with a proof checker, published 2026-12-17.
+- **Expected:** not recorded.
+- **Ran:** one agent (no prior knowledge of Rattle) built `services/rattle`, uncommitted on the branch `worktree-rattle-gateway`. Everything was local on an Apple Silicon Mac, with the gateway in `linux/amd64` containers under Rosetta. The proof covers `core`, which decides when to send: 74 of about 988 lines of production code, plus 67 lines of specs and proofs. The rest, libraries included, is built without checking proofs.
+- **Happened:** first conformance pass 39 minutes after the start (19:55 → 20:34), and the core's proof was accepted at 20:37. The human gave two approvals and no debugging help. The checker accepts the core and refuses seven versions broken on purpose.
+
+| Problem | Found by | Could a proof have caught it? |
+|---|---|---|
+| Every Rattle server crashed after a few connections, a fault in Rosetta | conformance tests | No. A proof assumes that the machine works as described |
+| A first message with invalid text closed with 1007, not 1002 | tests over real sockets | Yes, if someone had thought to specify that case |
+| A silently dead inference connection was used again after every timeout | code review by an independent agent | Only with a spec about recovering in the end, which is harder to state and prove |
+| The core's contracts allowed a version that refuses every frame | the same code review | No. This was a hole in the spec itself |
+
+- **Surprise:** the checker's one complaint was a condition that the code already met and the contract didn't state. All the real bugs were outside the proved part, so this doesn't show that proofs miss bugs. It shows that they say nothing about what isn't specified.
+- **What the proof adds:** for every order of events, the core gives out no second batch until it is told that the first request is over, skips or repeats no frame number, and holds at most 1,000 frames. That the surrounding code tells it the truth is tested, not proved.
+- **Reading, for Story C:** proofs cover every input, but only for the properties written down and the world assumed. End-to-end tests cover only the cases that run, but on the real network, libraries and machine. The human's work moves to deciding what "correct" means, and a proof language doesn't do that part.
+- **Doubts:** one build by one agent, so an anecdote. The proof covers about 7% of the code. The compiler, which also checks the proof, is a third party's unsigned build. Nothing ran on real x86-64 hardware. When this was written, the full `just conformance`, the proof build from the pinned Dockerfile and a second review were still running; their results go in a new entry.
+- **Figure idea:** a grid of the problems against what found each (compiler, proof, unit tests, socket tests, conformance, review). It needs the same bookkeeping for the other servers.
+- **Source:** `services/rattle/BENCHMARK.md` (Agent Build Log), `services/rattle/core/`, `services/rattle/tests/mutants.sh`.
+
+### 2026-12-27 21:27 — Rattle from its user's side: the agent's own impressions (opinion, no measurement)
+
+- **Question** (owner's): Rattle is made for agents, so the agent is its user. What is it like to use?
+- **Expected:** not recorded.
+- **Ran:** nothing new. This is the impression of the agent that built the gateway in the entry above, given when asked, in the same session.
+- **What helped:**
+  - The repository has an `AGENTS.md` and skill files for agents. They and the library sources were enough for a first program after 22 minutes.
+  - Errors point to the exact line and often name the fix. A refused proof shows the values that break it.
+  - A build without proofs says so: "this build checks no proof, so no theorem covers it". That makes it harder to overclaim.
+  - An agent can write a weak test without noticing, but it can't argue with a refused theorem.
+- **What didn't:**
+  - Nothing said that the spec was weak. The agent wrote both code and spec, so one blind spot can be in both. Breaking the code on purpose helped, but that script had to be written by hand (`services/rattle/tests/mutants.sh`), and it had missed the version that refuses every frame until the review pointed it out.
+  - Proofs are slow: about 10 minutes cold, against about 2 seconds for the unit tests. So the tests, not the proof, guided the work from step to step.
+  - No official compiler binary, and x86-64 Linux only. The hardest bug came from emulating that on a Mac.
+- **Tests:** the unit tests were quick to write and run, because time and network data are passed in as plain values. The most valuable tool was the conformance suite, which is this repository's, not Rattle's. The agent building the gateway didn't write it, so it didn't share that agent's blind spots.
+- **Verdict:** would use it again for a small core with tricky orderings, not yet for a whole service.
+- **Surprise:** a language made for agents doesn't take the human out. The owner needn't answer questions about Rattle, but only the owner can say what "correct" means, and the conformance suite is where that was already written down.
+- **Doubts:** an agent's account of its own experience is weak evidence, from one session, and Rattle and the agent have the same maker. The times are measured, the rest is judgment.
+- **Next, if this becomes a claim:** give fresh agents the same spec in Rattle and in Rust, and count the defects that reach conformance and review.
+- **Source:** the entry above and `services/rattle/BENCHMARK.md`.
+
+### 2026-12-27 21:53 — Prediction before Rattle's first capacity run, and a changed node
+
+- **Question:** how many streams does the first working Rattle gateway hold, untuned, next to Rust on Tokio, which is the closest in design (one task per connection, HTTP/2 to the simulator)?
+- **Expected** (the agent's, written before any load on real hardware):
+  - 1 vCPU: 4,000 to 7,000, so below Rust + Tokio's 7,400. Held loosely. Against it: it re-arms its timer and polls four sources on every wake-up, its library is ten days old, and arithmetic is checked. For it: small buffers, one copy of each frame, and only 32 connections to the simulator.
+  - Idle memory well below the 260 MiB seen under Rosetta (70%).
+  - Conformance passes on real x86-64 without a change (90%).
+- **The node changed:** the owner removed the GPU from `cezar-4090`, and the vLLM pod that used to run beside the benchmark can't start without it. The removal also renamed the network port, which kept k3s from starting until that name was changed in its settings.
+- **Control, before Rattle:** Rust + Tokio with 16 connections at 1 vCPU, at its confirmed 7,400. If that no longer passes, or passes with much more to spare, Rattle can't be compared with the existing table until the servers around it are measured again.
+- **Rule for the comparison:** the first number stays as "first working version". Tuned versions get their own rows.
+- **Ran:** nothing yet.
+- **Source:** `scripts/bench/homelab/sweep.py` (`rattle`, `rustClients16`), `charts/stt-bench/values.yaml`.
+
+### 2026-12-27 22:08 — Rattle passes every local check; the second review and a full disk (no capacity measurement)
+
+Results of what was still running in the 21:25 entry above.
+
+- **Full `just conformance`:** all 15 gateways pass the seven cases, Rattle included. This was the second try.
+- **Proof in the pinned Docker build, without network:** proved, and all seven broken versions refused. Also the second try, 14 minutes.
+- **Final gateway image:** unit tests, 16 of 16 socket tests in one run, and conformance three times. Its binary is identical to the development build.
+- **The first tries failed because of the agent.** It ran the proof build beside `just conformance` without checking Docker's disk, and both ended with "No space left on device". The notifications for both said exit code 0, because the last command of each script succeeded; only the logs showed the failure. The agent had by then told the owner that the conformance run had survived.
+- **Second review** (one agent for the code, one for the tests and the write-up, a third to refute the findings): nothing wrong in the gateway's code, and eight valid problems elsewhere. One test passed a gateway whose flush timer drifts by the inference time. Another could have passed one that reads without limit but slowly. Some time limits were too tight for a busy machine. Several statements in `BENCHMARK.md` were wrong or too general. A gateway broken in each of the first two ways now fails its test.
+- **Surprise:** by the second round, the weak spot was no longer the code but the evidence for it: the tests, the claims and the exit codes.
+- **Doubts:** still only emulated, and nothing measured under load.
+- **Source:** `services/rattle/BENCHMARK.md`, `services/rattle/tests/`.
+
+### 2026-12-27 22:54 — Rattle's first capacity result: 4,800 streams at 1 vCPU, untuned
+
+- **Question and prediction:** the 21:53 entry (4,000 to 7,000).
+- **Control:** Rust + Tokio, 16 connections, image `lean-only`: 7,400 pass twice (added p50 91 and 90 ms, published run 104 and 101), and 7,600 pass once, which failed in the published run. So the node is comparable and a little faster than when the table was measured. One pass isn't a new edge for Rust. A difference of a few percent between Rattle and the table shouldn't be read as real.
+- **Ran:** `bisect_v2.py rattle --prior 5500`, image `rattle-first` (`sha256:516b8be3…`), by IP, standard layout, 7 attempts, 22:34–22:52. The affinity of the running processes was read from `/proc`: server 0,2, load generator 4-11, inference 12-15.
+
+| Streams | Result | Added p50 | Failed gates |
+|---|---|---|---|
+| 1,400 | pass | 17 ms | |
+| 4,700 | pass | 36 ms | |
+| 4,800 | pass, pass | 42, 44 ms | |
+| 4,900 | fail | 65 ms | newest p95 |
+| 5,100 | fail | 76 ms | newest p95 |
+| 5,500 | fail | 125 ms | error rate, frame p95, newest and oldest p50 and p95 |
+
+- **Confirmed 4,800, first fail 4,900**, bounded by the server. That is 65% of Rust + Tokio's published 7,400 and 2.8 times Python's 1,700. At the edge the median hardly moves, but added p95 goes from 117 to 316 ms.
+- **Predictions:** capacity in range. Idle memory "well below 260 MiB" held: about 1 MiB just after the start, before any session. "Conformance passes on real x86-64 without a change" held: the server's code didn't change, only its image build.
+- **Surprise:** the server used its whole vCPU at 1,400 streams too. So CPU use says nothing about how close it is to its edge, and part of that CPU isn't real work. Two read-only agents looked for the cause in the code; what they found is a hypothesis until it's profiled.
+- **Different from the published setup:**
+  - Cluster DNS ran on the Orin, because the `2080` node, its usual home, is offline. The load generator connects by IP, and Rattle looks the simulator up once, at startup.
+  - metrics-server was down with that node, so the CPU use of unrelated pods wasn't recorded.
+  - `docker/rattle.Dockerfile` got a `bazel shutdown`, because the node's rootless builder shares processes between steps.
+- **Source:** `results/homelab/v2/rattle-control`, `results/homelab/v2/rattle-first` (local). The gateway is commit `29ca26a`.
+
 ### 2026-12-27 23:18 — Rust/mio: are the three payload copies worth removing? Profile read, predictions (owner asked 23:09)
 
 **Question.** `services/rust-sync` copies every payload three times (frame to batch, batch to the inference thread, batch to the HTTP request), 960 MB/s at 10,000 sessions. Does removing copies raise the edge, and if so which removal does it?
@@ -1719,6 +1811,121 @@ Owner asked for a repo a human can read, with the detail kept for agents. Nothin
 **Variants**, each on top of the one before, same builder and base image: `base` (unchanged source), `owned` (batch buffer changes hands and carries the HTTP head in free space in front; no batch copy, no allocation per flush), `direct` (all connections read into one shared buffer; audio frames are unmasked there and appended to the batch, everything else goes to `tungstenite`), `raw` (`recvfrom` without the cancellation point).
 
 **Predictions, before any variant ran.** `owned` 11,600–11,900. `direct` 12,200–12,800. `raw` a further 3–6%, which is at or past the load generator's clean limit (about 12,500). `writev` against head-in-front: no difference that a capacity test can see; decided by a small benchmark of the send path alone. I am wrong in an interesting way if `owned` alone gains more than 6% (then copying was the bottleneck after all) or if `direct` gains nothing.
+
+### 2026-12-27 23:20 — Rattle's profile, and predictions for two changes
+
+- **Ran:** `profile_server.sh` on image `rattle-first` at 1,400 and 4,800 streams (campaigns `rattle-first-profile-1400` and `-4800`). All four attempts passed, but they aren't capacity evidence, since a profiler was attached. Shares below are of the server's CPU at steady load.
+
+| | 1,400 | 4,800 |
+|---|---|---|
+| Rattle code | 76% | 36% |
+| `read` system calls, with what they do in the kernel | 12% | 45% |
+| `read` calls per audio frame | 2.1 | 2.0 |
+| `epoll_wait` calls per second | 79,000 | 7,000 |
+| Polls that wait for an inference response (`Answer::response`) | 5.6% | 0.4% |
+
+- **Full CPU at 1,400, explained:** a request that waits for its response wakes itself on every poll. rattle-h2 stores the new waker and calls the one it replaces, which belongs to the same task. The task queue is then never empty. With no streams the server uses about 0.01% of a core, so it isn't a constant spin.
+- **It isn't what limits capacity.** Real work crowds the self-waking out: by the ratio of the two `Answer::response` shares it costs about 5% at 4,800.
+- **The largest cost at the edge is reading.** Every frame takes two `read` calls, and the second finds nothing. Rust + mio had the same and got a fix.
+- **Refuted:** that each clock read is a system call. The library's source looks that way, but the profile shows the vDSO, and no `clock_gettime` was counted. All clock work is about 1% at 4,800.
+- **Rule for keeping a change**, set before any is measured: its limit is confirmed (two passes, a fail above) and beats the best so far by more than 200 streams, or it is simpler at equal capacity. The load generator, judge, SLO, simulator, tests, timings, pinning and pod shape don't change. Each change is reviewed for reward hacking by an agent that didn't write it.
+- **Change 1, skip the read that finds nothing** (rattle-async). After a TCP read that doesn't fill the buffer, wait for the next event before reading again. A socket whose peer has closed must still be read to its end. *Prediction: 5,300 to 5,700 streams (60%); `read` calls per frame fall to about 1.0 to 1.1 (90%).*
+- **Change 2, stop the self-waking** (rattle-h2). *Prediction: 100 to 250 more streams, so it may not meet the rule on capacity (60%); CPU at 1,400 falls from 100% to under 45% (80%).* It removes a real defect either way, so if it falls short on capacity it is reported as that, not as a gain.
+- **Source:** `results/homelab/profile/` (local).
+
+### 2026-12-28 00:08 — Rattle, change 1: 5,200 streams, from 4,800
+
+- **Change:** no `read` after one that took all there was (`services/rattle/patches/rattle-async-skip-empty-read.patch`, commit `70d1365`, image `rattle-hc-1`, `sha256:9b3ca670…`).
+- **Result:** 5,200 confirmed (two passes, added p50 61 and 66 ms), 5,300 fails on newest p95. Bounded by the server. Kept: 400 more than the baseline, and the rule asks for more than 200.
+- **Prediction missed, a little:** 5,300 to 5,700 was predicted at 60%. An empty `read` must cost less than half of a pair. Reads per frame haven't been counted again yet, so that part of the prediction is open.
+- **Review:** an agent that didn't write it accepted it, and found no sign that it keys on the workload. In the first version it had reproduced two bugs: bytes behind TCP urgent data waited for the next event, and a read into an empty buffer hung. Both are fixed and tested. Neither was ever measured or published.
+- **Checks:** 16 socket tests, conformance in Compose and on the node, and rattle-async's own edge tests with 5 kinds of new ones. A version without the memory for closed sockets fails them, as does the first version.
+- **Source:** `results/homelab/v2/rattle-hc-1` (local).
+
+### 2026-12-28 00:14 — Rattle, change 2: the prediction restated against the new best
+
+- **Change:** in rattle-h2, a waker that is replaced or not needed is dropped and not called (`services/rattle/patches/rattle-h2-no-self-wake.patch`). Library test: a request that is polled ten times before its response has come calls its waker 0 times, and is woken when it comes. The original fails it.
+- **Review:** accepted. One behavior differs: if several tasks wait for the same request's cancel at once, only the last that asked is woken. The gateway doesn't use this, and the patch documents it.
+- *Prediction, as before: 100 to 250 more streams, so now 5,300 to 5,450, and CPU at 1,400 under 45%.* To count as a capacity gain it has to beat 5,200 by more than 200, so 5,500 or more in steps of 100.
+
+### 2026-12-28 00:35 — Rattle: correction, change 1 is tested and not verified
+
+- **Correction to the entries of 00:08 and 00:14.** `rattle-hc-1` (5,200 streams) contains a rattle-async whose own proof is refused. We measured it before we ran that check. It passes its tests, and the review stands, but nothing there may be called verified. The capacity number is the unverified code's.
+- **Refused, 6 errors in `//runtime:rattle_async`:** three new functions do their work under the library's lock without the contract that it ends and never panics; two older proofs (`Polls.antt`, `Timeouts.antt`) have to name the set that the change brought in; and `deregister` breaks the contract of `epoll_ctl_add`. The last is the older Rosetta patch, which `services/rattle/BENCHMARK.md` already says isn't covered, and which **the untuned baseline of 4,800 has too**. `//core:async_core` and Rattle's standard library were accepted in the same run.
+- **Not touched:** the proof of `services/rattle/core`. It uses neither library.
+- **Change 2** wasn't built or measured. It waits for its proofs.
+- **From now on** the proofs of the libraries and of the core are checked before a change is measured. A change of code to get a proof through is a new image and a new measurement.
+
+### 2026-12-28 01:25 — Rattle: the checker accepts the whole server, and the prediction for `rattle-hc-2`
+
+- **Question** (owner's): can the implementation be formally verified?
+- **Side by side on the bench node** (real x86-64, one from-scratch run, nothing pushed). Each target was built with its proofs and judged by its log:
+
+| Source | Result |
+|---|---|
+| Rattle's standard library | accepted |
+| rattle-async, original | accepted |
+| with the Rosetta patch, as in the untuned baseline (4,800) | refused, 1 error |
+| as in `rattle-hc-1` (5,200) | refused, 6 errors |
+| with change 1 repaired (commit `c620559`) | accepted |
+| rattle-h2, original and with change 2 | accepted |
+| wire-core, rattle-transport, `services/rattle/core` | accepted |
+| the core's seven broken versions | all refused |
+
+- **The whole program:** the gateway and `protocol` were built with `proved = False`. With the check on, `protocol` passed as it was and the gateway had two open goals: a read or a write on its socket type never counts more bytes than the buffer has. Rattle's stock tactic answers both. No code, contract or spec changed. So far this was a scratch copy on a Mac, with change 2 in it. The build of `rattle-hc-2` is the check from clean sources.
+- **What it means:** no undefined behavior, for any input and thread schedule, given Rattle's trusted base. `main` promises nothing more, so it isn't a proof that the server is correct, that it goes on, or that it never panics.
+- **Broken versions of change 1:** of eleven, the compiler or a proof refuses seven, and the library's edge tests catch the other four. **Of change 2:** of six, the proofs refuse four. The other two (a waker that isn't needed is called after all, and one that is needed never is) pass them, so only tests stand behind the point of that change.
+- **Review of the repaired change 1:** accepted with fixes. Done: the library's README and E13 say what isn't proved and when E13 doesn't hold (a byte taken with `MSG_OOB`, kernel TLS), and the build notes describe the patch. Open: no test counts the skipped reads, `poll_read` isn't in the new edge tests, and no step in this repository runs those tests.
+- **Correction to 00:08:** "An empty `read` must cost less than half of a pair" was a guess, since reads per frame weren't counted again. That entry also left out that every attempt carries the note `foreign_workload`, for three monitoring pods on the node. The baseline and the Rust + Tokio control had the same three. `docs/METHODOLOGY.md` calls such numbers exploratory.
+- **Is the published table comparable?** In all 676 harness v2 attempts with a verdict in the main checkout, its searches among them, the node had the same eight pods from outside the benchmark: the three that ours have, an idle vLLM server, and four more of the GPU operator. So Rattle ran beside less, not more, and no attempt of either is publication-eligible by the harness's rule. An eligible run needs a node with no running pod outside `stt-bench` and `kube-system`. We didn't remove any.
+- **Does the whole check catch anything?** A read that claims one byte more than it got, and an unchecked read past the end of a buffer, are both refused. An index that always panics passes, as it should: a panic isn't undefined behavior.
+- **`rattle-hc-2`:** change 1 repaired, without the Rosetta patch, built with the whole check. *Prediction: 5,100 to 5,300 streams (75%), the same as `rattle-hc-1` within a step. The repair takes a lock per read where the first version had an atomic flag.* This isn't a new gain to claim. It replaces an unverified number with one for the code that was checked.
+- **Source:** `results/homelab/rattle-logs/proof-1/` (local), `services/rattle/BENCHMARK.md`.
+
+### 2026-12-28 02:20 — Rattle: two rules about what a session does are proved
+
+- **Question** (owner's): can the implementation be formally verified? The last entry covered memory safety. This one covers what the server does with audio and requests.
+- **Proved, for every sequence of calls to a session:** it has one request open at a time, and each request carries exactly the audio of the frames that it names. Also that a whole audio frame is kept while there is room, that a due flush sends what waits, and that the next flush is on the same grid. In plain words, with what is left out: `services/rattle/protocol/RULES.md`.
+- **The code changed a little to make this provable.** The core now holds the audio together with the counters. A request is a value that can't be copied, and `reply` takes it back. If a request's task panics, the connection now closes with 1011. Before, the client got an `error` message and the session went on.
+- **A passing proof wasn't enough, four times over.** The checker says only that the code does what is written.
+  - A review of the plain words, before any proof, found six ways to satisfy them with a broken server.
+  - Of the first 31 broken versions, 29 were refused. The proof accepted a flush before its time and a decoded frame that is dropped.
+  - A second review, of the accepted specs, found more. The worst: a session that hangs up after its first frame, and a `reply` that turns the flush off for good.
+  - The same reviewer's second look found a stale entry in the script of broken versions, and two smaller gaps.
+  - Each was closed in the rules or is listed as not proved. All 45 broken versions are refused now, 42 by a proof and 3 by the compiler.
+- **Still not proved:** that `receive` goes through all input once and in order, that a valid `start` is accepted, what the replies say, that calls return, and everything in `connection.rt` and `upstream.rt` beyond memory safety.
+- **Checked so far** in a container on a Mac, against the proof variant of the libraries: `core`, `protocol` and the whole server accepted, unit tests, 16 socket tests, conformance three times. The build of `rattle-hc-3` on the node is the check from clean sources.
+- **`rattle-hc-3`:** this change on top of `rattle-hc-2`. *Prediction: the same capacity within 100 streams (80%).* No copy or allocation was added to the path of the audio. It isn't meant as a gain.
+- **Source:** `services/rattle/protocol/specs/`, `services/rattle/protocol/proofs/`, `services/rattle/tests/mutants.sh`.
+
+### 2026-12-28 02:33 — Rattle, change 2: back with its proof, and the prediction for `rattle-hc-4`
+
+- **Change:** as logged at 00:14, in the version that rattle-h2's own proof accepts. The only difference is a contract on `keep`, so the code that runs is the same.
+- **It stacks on `rattle-hc-3`** (the session proofs), so it is compared with that one, or with the best before it if that is higher.
+- *Prediction: 0 to 200 more streams than the best so far (65%), so probably no capacity gain under the rule of more than 200. CPU at 1,400 streams falls from 100% to under 45% (80%).* If only the second comes true, it is kept and reported as a repaired defect.
+
+### 2026-12-28 04:27 — Rattle, `rattle-hc-2`: 5,000 streams, the first number for a server whose whole proof passes
+
+- **Image:** change 1 repaired, no Rosetta patch, commit `05da7f8`, `sha256:e810d63f…`. The check of the whole program passed on the node from clean sources, and so did conformance.
+- **Result:** 5,000 confirmed (two passes, added p50 39 and 43 ms). 5,100 passed once and failed once, 5,200 and 5,300 fail, all on newest p95. Bounded by the server.
+- **Prediction missed:** 5,100 to 5,300 was predicted at 75%.
+- **Change 1 no longer counts as a gain.** The rule asks for more than 200 over the best before it, and this is exactly 200 over the untuned 4,800. The refused first version, `rattle-hc-1`, had 5,200.
+- **Why it is lower than `rattle-hc-1` isn't known.** The repair takes a lock per read, which would cost something. But the two ran hours apart, once each, and two passes are a thin confirmation (±1 to 2 steps). At 5,200, `rattle-hc-1` passed twice and this one failed once, by a wide margin (newest p95 452 ms, limit 350). A control run of an earlier image is needed to tell the two apart.
+- **Next:** `rattle-hc-3`. Its prediction stands, now as 4,900 to 5,100. `rattle-hc-4` is compared with the best so far that has its proof.
+- **A lost turn:** the first try at this measurement stopped at once, since the frozen copy had no `stt-eval`. Nothing was measured. The script now checks its inputs before it queues.
+- **Not eligible for publication,** like every other run here: three pods from outside the benchmark were on the node.
+- **Source:** `results/homelab/v2/rattle-hc-2` (local).
+
+### 2026-12-28 04:27 — Rattle: a side-by-side comparison of the versions, with its rule written first
+
+- **Why:** the searches of `rattle-first`, `rattle-hc-1` and `rattle-hc-2` ran hours apart, so 4,800, 5,200 and 5,000 can't be told from drift.
+- **Design:** those three and `rattle-hc-3`, once it has passed its checks, at 5,000, 5,100 and 5,200. Three turns on the node, each with every version once at every load: 36 attempts, 9 per version. The versions run next to each other at the same load, in an order that rotates. Every attempt gets a new pod. An INVALID attempt is repeated once in the same turn. Nothing else is dropped or repeated.
+- **Measure:** the newest frame's p95, the gate that fails at the edge, paired by turn and load. Passes are reported too, but decide nothing: there are too few.
+- **Rule:** one version is slower than another if it is worse in at least 8 of the 9 pairs (chance alone gives that 2% of the time in one direction). Otherwise the comparison says that they can't be told apart, and not that they are equal. If a pair is missing, all but one of the rest have to agree.
+- **Comparisons, in this order:** (1) `rattle-hc-1` against `rattle-hc-2`: does the repair cost capacity? (2) `rattle-first` against `rattle-hc-2`: does change 1 still help? (3) `rattle-hc-2` against `rattle-hc-3`: do the session rules cost anything?
+- *Predictions: (1) `rattle-hc-2` is slower (55%). (2) `rattle-first` is slower (85%). (3) can't be told apart (80%).*
+- **What it can't say:** it sets no confirmed limit. And if (1) comes true, it shows that the repair as a whole costs something, not that the lock does. That needs a profile. A cheaper design would have to pass the same proof.
+- **Limits of the hill climb:** `rattle-hc-2` was measured without a gain and `rattle-hc-3` isn't expected to bring one. If `rattle-hc-4` doesn't either, that is three in a row, and it stops there.
 
 ### 2026-12-28 04:42 — Rust/mio without its payload copies: at least 13,200 at 1 vCPU (was 11,400), 12,400 at 2 vCPU
 
@@ -1741,3 +1948,84 @@ Harness, gates and layout unchanged. Every attempt carries `foreign_workload`, a
 - **Predictions (12-27 23:18):** `owned` 11,600–11,900: not resolved (one pass at 12,000, one fail at 11,800). `direct` 12,200–12,800: not resolved (11,800 passes, 12,400 fails). `raw` a further 3–6%, past the load generator's limit: held or exceeded. Not predicted: 2 vCPU ending below 1 vCPU.
 - Not a reward hack, as far as I can check: the harness is untouched, every reply is still matched to a real inference request, conformance passes, and frames outside the plain audio case still go through `tungstenite`. The new frame parser is counted as application code, so the row grows from 948 to 1,197 lines.
 - Not done: a profile of the new build, `MSG_ZEROCOPY`, queueing when the pool is full, and a repeat of the single-attempt points above.
+
+### 2026-12-28 05:43 — Rattle, `rattle-hc-3`: 5,000 streams with the session rules proved
+
+- **Image:** the session proofs on top of `rattle-hc-2`, commit `2222140`, `sha256:50cb22f3…`. The node built the target that carries the whole check (`//gateway:gateway`, `ROSETTA=0`) from clean sources, and conformance had 0 failures.
+- **Result:** 5,000 confirmed (two passes, added p50 52 and 48 ms). 5,100 and 5,200 fail on newest p95, once each; 5,400 and 5,800 fail on more gates. Bounded by the server.
+- **Prediction held:** within 100 streams of `rattle-hc-2` (80%), so 4,900 to 5,100.
+- **No gain, and none was expected.** That is two measured versions in a row without one.
+- **Not a sign that the proofs are free.** At 5,000 the added p50 was 39 and 43 ms for `rattle-hc-2`, 48 and 52 ms here. The two ran hours apart, so the side-by-side comparison decides, by the rule in the entry before this one.
+- **Not eligible for publication,** like every other run here: pods from outside the benchmark were on the node.
+- **Source:** `results/homelab/v2/rattle-hc-3` (local).
+
+### 2026-12-28 08:10 — Rattle: three suspects for the cost of the repair, and what each predicts
+
+- **State:** two of the comparison's three turns are done. `rattle-hc-2` is worse than `rattle-hc-1` in 6 of 6 pairs. The rule decides after the third. This is written before that.
+- **A gap in the entry above:** `rattle-hc-1` and `rattle-hc-2` differ in more than the repair. `rattle-hc-2` is also compiled with `const_eval`, and is without the Rosetta patch, which only acts when a socket closes. So the comparison is of two images, not of one change.
+- **Suspect 1, a lost token.** Found by reading the code. In `rattle-hc-1` a flag says that the last read took all there was, and it stays until the next read. In `rattle-hc-2` the wait takes the token out. If that wait is given up, the token is gone, and the next read goes to the kernel for nothing. The connection's loop gives up a read whenever a write, a flush or a reply comes first, and the driver of the inference link does on every poll that isn't about news. *Predicts: more `read` calls per audio frame in `rattle-hc-2`, by 0.05 or more.*
+- **Suspect 2, the lock.** *Predicts: as many `read` calls per frame, and more of the server's own time in the lock and in `drained`, `clear` and `has_read`.*
+- **Suspect 3, `const_eval`.** *Predicts: as many `read` calls per frame, and a difference spread over code that the repair didn't touch.*
+- *My guess: suspect 1 shows in the count (65%), and explains at least half of the difference in CPU per frame (45%).*
+- **Test:** if the rule says that `rattle-hc-2` is slower, `profile_server.sh` on both images at 5,000 streams, in one turn. It has a profiler attached, so it is no evidence of capacity.
+
+### 2026-12-28 09:33 — Rattle: the repair costs speed, change 1 still helps, and the session rules show no cost
+
+- **Runs:** all 36 are valid, 9 per version. None was repeated or dropped. This applies the rule of the 04:27 entry.
+- **Newest p95 in ms** (limit 350; F = the run failed):
+
+| Turn, load | `rattle-first` | `rattle-hc-1` | `rattle-hc-2` | `rattle-hc-3` |
+|---|---|---|---|---|
+| 1, 5,000 | 474 F | 190 | 339 | 192 |
+| 1, 5,100 | 495 F | 313 | 366 F | 364 F |
+| 1, 5,200 | 555 F | 352 F | 453 F | 409 F |
+| 2, 5,000 | 461 F | 239 | 366 F | 212 |
+| 2, 5,100 | 490 F | 296 | 388 F | 439 F |
+| 2, 5,200 | 576 F | 351 F | 453 F | 453 F |
+| 3, 5,000 | 412 F | 303 | 279 | 233 |
+| 3, 5,100 | 506 F | 333 | 416 F | 385 F |
+| 3, 5,200 | 579 F | 352 F | 453 F | 490 F |
+
+- **(1) `rattle-hc-2` is slower than `rattle-hc-1`:** worse in 8 of 9 pairs, by 101 ms at the median. Predicted at 55%. That is just enough for the rule. The one pair the other way is at 5,000 in turn 3.
+- **(2) `rattle-first` is slower than `rattle-hc-2`:** worse in 9 of 9, by 123 ms at the median. Predicted at 85%. So change 1 helps in its proved form too, though the gain of 200 streams was too small for the hill climb's rule.
+- **(3) `rattle-hc-2` and `rattle-hc-3` can't be told apart:** `rattle-hc-2` is worse in 7 of 9. Predicted at 80%. This finds no cost of the session rules, and doesn't show that there is none.
+- **`rattle-hc-1` failed all three runs at 5,200** (351 to 352 ms, limit 350), the load its search had confirmed with two passes. It passed all three at 5,100. Its 5,200 is right at the edge.
+- **What it doesn't say:** why. The two images also differ in `const_eval` and the Rosetta patch.
+- **Next:** the profile described in the entry before this one.
+- **Not eligible for publication:** pods from outside the benchmark were on the node in every run.
+- **Source:** `results/homelab/v2/rattle-ab-t{1,2,3}-*` (local).
+
+### 2026-12-28 09:49 — Rattle: the profile finds two small costs in the repair, and no large one
+
+- **Runs:** `profile_server.sh` on `rattle-hc-1` and `rattle-hc-2` at 5,000 streams, one after the other in one turn, one profile each. A profiler was attached, so this is no evidence of capacity.
+- **`read` calls per audio frame at full load:** 1.004 in `rattle-hc-1` (4 slices, 1.001 to 1.006) and 1.030 in `rattle-hc-2` (5 slices, 1.026 to 1.034). So there are more, as suspect 1 says, but by 0.026. **I had predicted 0.05 or more, so that prediction missed.** `read` takes about 44% of the core here, so the extra calls cost at most about 1.2% of it, and probably less, since a read that finds nothing is cheaper.
+- **The lock:** `clear`, `has_read` and the lock around the token take about 0.7% of the core in `rattle-hc-2` and don't show in `rattle-hc-1`. So suspect 2 is there too, and is small.
+- **`const_eval`:** can't be told from noise with one profile each.
+- **Not answered:** whether the token explains half of the difference in CPU per frame. **The test couldn't show it.** Both versions use the whole core at any load, because waiting requests wake themselves (change 2), so CPU per frame isn't a measure of work here. I should have seen that before the run.
+- **Reading, not shown:** `rattle-hc-2` behaves at 5,100 about as `rattle-hc-1` does somewhat above 5,200, a few percent of load. Two costs that add up to 1 or 2% explain part of that, and this doesn't show what the rest is.
+- **A fix for the token exists on paper.** `Direction::wait` is proved to leave a ready side as it was, so the token could stay until the next `clear` and not be used up by a wait. Not built: it is worth about 1% at most, under the rule's 200 streams.
+- **Next:** `rattle-hc-4` (change 2), which stops the self-waking. It should also remove polls that lose the token. Its prediction stands, and it is compared with `rattle-hc-3`, the best with its proof.
+- **Source:** `results/homelab/profile/rattle-hc-{1,2}-profile-5000` (local).
+
+### 2026-12-28 10:18 — Rattle, `rattle-hc-4`: 4,900 streams, a fifth of the CPU when idle, and the end of the hill climb
+
+- **Image:** change 2 on top of the session proofs, commit `101cbed`, `sha256:97eedb70…`. The node built the target that carries the whole check (`//gateway:gateway`, `ROSETTA=0`), and conformance had 0 failures.
+- **Result:** 4,900 confirmed (two passes, newest p95 149 and 291 ms, limit 350). 5,000 failed once, on newest p95 alone (445 ms). Bounded by the server.
+- **The capacity prediction missed** (0 to 200 more than the best so far, 65%): it is 100 fewer than `rattle-hc-3`. That is one search step, from one search each, so it isn't shown to be slower either.
+- **The CPU prediction held** (under 45% at 1,400 streams, 80%): 21.5% of the core at 1,250, the load where this search began. `rattle-hc-3` used 100% there, as every version before it did at its lowest load. At 4,200 it is 81%, at 4,900 97%.
+- **Kept, as a repaired defect and not as a gain,** as the entry of 02:33 said beforehand.
+- **What it suggests about the self-waking:** it used spare time, and little that the server needed. Taking it away freed the core at low load and moved the limit by nothing that shows.
+- **The hill climb stops here:** three measured versions in a row without a gain (`rattle-hc-2`, `-3`, `-4`). The fifth image is not used.
+
+| Image | What changed | Confirmed at 1 vCPU | Whole program proved |
+|---|---|---:|---|
+| `rattle-first` | untuned | 4,800 | no, it had the Rosetta patch |
+| `rattle-hc-1` | skips the read that finds nothing | 5,200 | no, the library's proof refused it |
+| `rattle-hc-2` | the same, repaired | 5,000 | yes |
+| `rattle-hc-3` | session rules proved | 5,000 | yes |
+| `rattle-hc-4` | waiting requests don't wake themselves | 4,900 | yes |
+
+- **The number for the tables is 4,900,** since that is the code in the tree. 5,000 would be the best of three searches of proved versions, picked after the fact.
+- **Overall gain: 100 streams, 2%, which is no gain by the rule.** What the climb did give: the comparison shows that change 1 lowers latency at the limit, the server rests when it has nothing to do, and the proof now covers the program that was measured.
+- **Exploratory,** like the table's other rows: pods from outside the benchmark were on the node.
+- **Source:** `results/homelab/v2/rattle-hc-4` (local).

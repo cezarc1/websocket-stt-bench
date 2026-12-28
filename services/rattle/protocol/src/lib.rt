@@ -1,0 +1,10 @@
+//! The STT protocol without any IO: bytes, times and replies go in, and bytes and audio batches come out.
+
+#![dialect(Rust)]
+
+pub mod infer;
+mod json;
+pub mod session;
+
+#[cfg(test)]
+mod tests;

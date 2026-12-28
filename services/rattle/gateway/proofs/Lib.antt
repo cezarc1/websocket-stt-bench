@@ -1,0 +1,2 @@
+-- Rattle's stock tactic answers both goals: a read or a write on `Socket` never counts more bytes than its buffer has.
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

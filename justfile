@@ -1,5 +1,8 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
+# Rattle's server needs a patch to run under Rosetta: see docker/rattle.Dockerfile.
+export ROSETTA := if os() == "macos" { "1" } else { "0" }
+
 default:
     @just --list
 
@@ -241,6 +244,21 @@ ocaml-epoll-test:
     case "$arch" in arm64|aarch64) default_platform=linux/arm64 ;; x86_64|amd64) default_platform=linux/amd64 ;; *) default_platform=linux/amd64 ;; esac; \
     platform="${OCAMLEPOLL_PLATFORM:-$default_platform}"; \
     docker buildx build --platform "$platform" -f docker/ocaml-epoll.Dockerfile --target build .
+
+# Build the Rattle gateway's image, which runs its unit tests.
+rattle-build:
+    docker build --platform linux/amd64 --build-arg ROSETTA -t stt-rattle:local -f docker/rattle.Dockerfile .
+
+# Check the proofs of the libraries and of services/rattle, and that they refuse broken versions (~25 min cold).
+rattle-proof:
+    docker build --platform linux/amd64 --target proof --build-arg ROSETTA=0 -t stt-rattle-proof:local -f docker/rattle.Dockerfile .
+
+# Edge cases over sockets and conformance, against the real simulator. Needs cargo and Python 3.10+ here.
+rattle-test: rattle-build
+    cargo build --locked -p stt-inference-server -p stt-loadgen --bin stt-inference-server --bin stt-conformance
+    services/rattle/tests/run.sh stt-rattle:local
+
+rattle-check: rattle-test rattle-proof
 
 oxcaml-epoll-conformance:
     cleanup() { docker compose --profile single --profile loadgen down >/dev/null 2>&1 || true; }; \
