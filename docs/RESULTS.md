@@ -8,7 +8,7 @@ Concurrent WebSocket sessions held inside the [SLO](METHODOLOGY.md#the-slo-what-
 
 | Runtime | How it is written | 1 vCPU | 2 vCPU | LoC | Runs |
 |---|---|---:|---:|---:|---|
-| Rust 1.95.0 / `mio` (two threads), no async runtime | epoll event loops, agent-written | **11400** | ≥ 12400 (harness limit) | 948 | [runs](../services/rust-sync/BENCHMARK.md) |
+| Rust 1.95.0 / `mio` (two threads), no async runtime | epoll event loops, agent-written | **≥ 13200** (harness limit) | 12400 | 1197 | [runs](../services/rust-sync/BENCHMARK.md) |
 | OCaml 5.4.1, no Async (the OxCaml row's source, stock compiler) | epoll event loop, agent-written | 9700 | — | 985 | [runs](../services/ocaml-epoll/BENCHMARK.md) |
 | [OxCaml 5.2.0+ox](https://oxcaml.org/), no Async | epoll event loop, agent-written | 9600 | — | 980 | [runs](../services/ocaml-oxcaml-epoll/BENCHMARK.md) |
 | C++23 / [uWebSockets](https://github.com/uNetworking/uWebSockets) | epoll event loop (the library's) | 8700 | ≥ 12600 (harness limit) | 1303 | [runs](../services/cpp23-uwebsockets/BENCHMARK.md) |
@@ -28,9 +28,11 @@ The [build pins](../versions.lock.toml) include Clang 21.1.8 for C++23 and Erlan
 How to read it:
 
 - "How it is written" is the strategy, not the runtime. On Linux every server here ends up on epoll. What differs is whether the server's own code runs as callbacks on the event loop, or a runtime such as Tokio, OCaml's Async or Go's scheduler runs tasks, goroutines, threads or actors on top of it.
-- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
-- Each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
+- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies)), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
+- Unless marked "≥", each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
 - "≥" rows are lower bounds: above about 12,500 sessions the load generator, not the server, ends the measurement.
+- Rust on `mio` holds less on 2 vCPU than on 1. At 2 vCPU it fails on [short bursts of errors](../services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1) with CPU to spare.
+- That server has now been tuned from a profile, like async Rust. The others only had the code review, so part of its lead is extra attention.
 - "—" means a single event loop that can't use a second core.
 - Another workload was idling on the node during the run, so by the harness's own rules these are exploratory, not final.
 
@@ -57,16 +59,16 @@ Five rows (†) use the same code at a changed deployment setting. Each was foun
 - **Async tasks:** each connection is written as straight-line code with `await` points, which the compiler turns into a state machine. A runtime (Tokio, OCaml's Async, asyncio) owns the event loop and resumes the right task when its socket or timer is ready.
 - **User-space threads** (goroutines, Java virtual threads, BEAM processes): each connection looks like its own blocking thread with its own stack, and the runtime parks it when it would block and runs thousands of them on a few kernel threads. Actors add a mailbox to each.
 
-Why do the agent-written loops hold more? epoll itself adds nothing, since every server is on it: the difference is what sits between epoll and the server's code. Each client sends 50 frames a second, so 11,400 clients is 570,000 frames a second on one core, about 1.75 µs per frame for everything. We profiled three Rust servers that share a WebSocket parsing library, each within 400 clients of its edge; the first is the async server as it stood until 2026-12-19, kept here because the rewrite is the experiment:
+Why do the agent-written loops hold more? epoll itself adds nothing, since every server is on it: the difference is what sits between epoll and the server's code. Each client sends 50 frames a second, so 13,200 clients is 660,000 frames a second on one core, about 1.5 µs per frame for everything. We profiled three Rust servers that share a WebSocket parsing library, each within 400 clients of its edge; the first is the async server as it stood until 2026-12-19, kept here because the rewrite is the experiment. The last is the `mio` server before its copies were removed on 2026-12-28; the new version has not been profiled:
 
 | Rust 1.95.0 server, 1 vCPU | Edge | Per frame | In system calls | Outside them | Receive calls per frame |
 |---|---:|---:|---:|---:|---:|
 | Async (Tokio), two tasks per session (replaced) | 6100 | 3.3 µs | 1.5 | 1.8 | 0.90 |
 | Async (Tokio), one task per session (the row above) | 7400 | 2.7 µs | 1.3 | 1.4 | 0.61 |
-| Agent-written loop (`mio`) | 11400 | 1.8 µs | 1.2 | 0.6 | 0.29 |
+| Agent-written loop (`mio`), before 2026-12-28 | 11400 | 1.8 µs | 1.2 | 0.6 | 0.29 |
 
 - A quarter of the original gap was the agent's code, not async: the rewrite keeps Tokio, axum and the same settings but runs one task per session, with no per-frame channel check or lock, and holds 21% more.
-- What remains is 1.5×, and nearly all of it is outside the kernel: 0.8 µs more work per frame, the largest named parts being Tokio's readiness checks, timer polls and wake-ups and axum's WebSocket layer.
+- What remained at that point was 1.5×, and nearly all of it is outside the kernel: 0.8 µs more work per frame, the largest named parts being Tokio's readiness checks, timer polls and wake-ups and axum's WebSocket layer.
 - The agent-written loop also batches best: pushed to its edge it reads 3.4 frames per receive call.
 - At the same 6,000 clients the first and last rows use nearly the same CPU (1.0 and 0.9 core), so the difference is in how each behaves when pushed.
 
@@ -82,6 +84,7 @@ We tested six implementations at 4 vCPUs on December 18, 2026. For each one, we 
 - **Go's 2-vCPU number is a dip, not a limit:** 5700 → 6900 → at least 12500. It fails at 2 vCPU using about 1.3 of 2 cores; at 4 vCPU the load generator gives out first. Cause not isolated.
 - **Free-threading doesn't pay at any size here:** the GIL build (four worker processes) holds 5200 at 4 vCPU against 4800 for the free-threaded build (four threads); they tie at 1 and 2 vCPU.
 - **Java lands 19% under its curve** (11000) because its 3 GiB heap, sized for one core, runs out; past that it sheds most sessions.
+- Rust on `mio` isn't in the chart. It held more on 1 vCPU than on 2, so there is no step to fit.
 - The five servers with confirmed limits handled 69–76% as many streams per vCPU at 4 vCPUs as they did at 1. We assume horizontal scaling has no upper limit. We measured vertical scaling with [one gateway pod](../scripts/bench/homelab/cluster_attempt.py) at a time.
 - Not run at 4 vCPU: Async Rust and C++ (beyond what the harness can drive) and the two-thread Rust build.
 
@@ -109,16 +112,17 @@ Counted by [`scripts/loc_count.py`](../scripts/loc_count.py), run on the current
 | Go 1.26.10 / `net/http` | 802 | 802 | 7 |
 | Scala 3.3.7 / Pekko | 846 | 846 | 10 |
 | TypeScript 6.0.3 / Bun 1.3.13 | 932 | 932 | 7 |
-| Rust 1.95.0 / `mio` (two threads) | 948 | 1,421 | 12 |
 | OxCaml 5.2.0+ox, epoll | 980 | 2,113 | 25 |
 | OCaml 5.4.1, epoll | 985 | 2,118 | 26 |
 | Java 25.0.3+9 / Helidon Níma | 1,013 | 1,013 | 17 |
 | OCaml 5.4.1 / Async | 1,039 | 1,572 | 29 |
+| Rust 1.95.0 / `mio` (two threads) | 1,197 | 1,697 | 15 |
 | C++23 / uWebSockets | 1,303 | 1,303 | 14 |
 | OxCaml 5.2.0+ox / Async | 1,930 | 2,470 | 35 |
 
 - Production code only: no tests, comments, docstrings or blank lines.
 - To compare like with like, the count leaves out whole files that rebuild something other servers get from a library or their runtime: the WebSocket protocol, HTTP/1.1, JSON primitives, the event loop. That applies to the four OCaml servers and to Rust on `mio`; the file list is `INFRA` in the script.
+- Rust on `mio` grew from 948 lines when its copies were removed. Its new audio-frame parser is counted here, although it is WebSocket protocol code.
 - OxCaml + Async includes a 581-line diagnostics module that is off in every measured deployment.
 - The code was tidied after the measurement without changing behaviour, so it is not byte-for-byte what was measured.
 

@@ -1719,3 +1719,25 @@ Owner asked for a repo a human can read, with the detail kept for agents. Nothin
 **Variants**, each on top of the one before, same builder and base image: `base` (unchanged source), `owned` (batch buffer changes hands and carries the HTTP head in free space in front; no batch copy, no allocation per flush), `direct` (all connections read into one shared buffer; audio frames are unmasked there and appended to the batch, everything else goes to `tungstenite`), `raw` (`recvfrom` without the cancellation point).
 
 **Predictions, before any variant ran.** `owned` 11,600–11,900. `direct` 12,200–12,800. `raw` a further 3–6%, which is at or past the load generator's clean limit (about 12,500). `writev` against head-in-front: no difference that a capacity test can see; decided by a small benchmark of the send path alone. I am wrong in an interesting way if `owned` alone gains more than 6% (then copying was the bottleneck after all) or if `direct` gains nothing.
+
+### 2026-12-28 04:42 — Rust/mio without its payload copies: at least 13,200 at 1 vCPU (was 11,400), 12,400 at 2 vCPU
+
+Harness, gates and layout unchanged. Every attempt carries `foreign_workload`, as all rows do. `raw` below is the build with all three changes; `exp3-direct` is the same three changes rebuilt from the final source.
+
+| Image | vCPU | Pass | Fail | Invalid (load generator lag) |
+|---|---:|---|---|---|
+| `review-fixes`, re-run | 1 | 11,400 ×2, 11,800 | 11,600 (errors) | |
+| `exp1-base` | 1 | | 11,800, 12,000 (newest p50) | |
+| `exp1-owned` | 1 | 12,000 | 11,800 (errors) | |
+| `exp2-merge` (`owned` + direct `recvfrom`) | 1 | 11,800, 12,000, 12,200 ×2 | 12,000 (errors), 12,100, 12,400 ×2, 12,600 (newest p50) | |
+| `exp1-direct` | 1 | 11,800 | 12,400 (errors) | |
+| `exp1-raw` | 1 | 12,400, 12,900, 13,200 | | 13,300, 13,400 ×2, 14,300 ×2 |
+| `exp3-direct` | 1 | 13,000, 13,200 ×2 | | 13,000 ×3 |
+| `exp3-direct` | 2 | 12,400 ×2 | 12,800, 13,000, 13,200 (errors) | 13,200 ×2 |
+
+- **1 vCPU: lower bound 13,200**, passed three times with no valid fail (added p50 49–82 ms, the whole core used). At 14,300 the invalid attempts also failed the server's own gates, so its edge is probably not far above.
+- **2 vCPU: confirmed 12,400, first fail 12,800**, on 1.17 of 2 cores. This replaces the lower bound of 12,400 from 12-18. It is a server limit now, not the harness.
+- **What fails at 2 vCPU:** bursts of `connection_reset` replies with `inference_elapsed_ms` 0. In all four recordings with errors (three fails, one of the invalid runs) no request reaches the simulator for 100 to 200 ms while clients keep sending; then the waiting batches exceed the 2,048 connection slots and `submit()` rejects the rest. Cause of the stall unknown. The OxCaml epoll server queues here instead; not tried on this one, because it changes behaviour.
+- **Predictions (12-27 23:18):** `owned` 11,600–11,900: not resolved (one pass at 12,000, one fail at 11,800). `direct` 12,200–12,800: not resolved (11,800 passes, 12,400 fails). `raw` a further 3–6%, past the load generator's limit: held or exceeded. Not predicted: 2 vCPU ending below 1 vCPU.
+- Not a reward hack, as far as I can check: the harness is untouched, every reply is still matched to a real inference request, conformance passes, and frames outside the plain audio case still go through `tungstenite`. The new frame parser is counted as application code, so the row grows from 948 to 1,197 lines.
+- Not done: a profile of the new build, `MSG_ZEROCOPY`, queueing when the pool is full, and a repeat of the single-attempt points above.
