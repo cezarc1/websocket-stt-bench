@@ -147,6 +147,32 @@ docker compose --profile single --profile loadgen down
 - [ ] Find out why [Rattle](services/rattle) fails from 5,200 to 6,000 streams on 1 vCPU and then passes at 6,500.
 - [ ] Test [Blood](services/blood-vein) with long runs, clients that stop reading and a model server that goes away. I'm also curious how much time its incremental checks and selective test runs would save here.
 
+## What did the agents think of Blood and Rattle?
+
+[Blood](https://github.com/anomalyco/blood) and [Rattle](https://github.com/anthropics/rattle) are both built with coding agents in mind. So I asked the agents that wrote these two servers how it went.
+
+### Blood
+
+Astra 6.3 wrote the first version and Opus 5.6 tuned it.
+
+- **Liked:** Astra 6.3 was "pleasantly surprised". Conformance passed about eight minutes after its initial research. Compiler errors were precise, and after an edit Blood reran only the tests that the change affected.
+- **Struggled with:** socket ownership. Blood wouldn't let it keep an owned socket in a regular map, so it fell back to raw file descriptors and gave up some of that safety.
+- **What the compiler missed:** every big capacity bug compiled and passed conformance. The hardest was a collapse at 10,400 streams. Opus 5.6 had to overload the server on purpose to find one library call using 65% of the CPU.
+
+[Blood's full build log](services/blood-vein/README.md#agent-build-log)
+
+### Rattle
+
+Opus 5.6 wrote it, proofs included, and tuned it. Anthropic makes both Opus and Rattle.
+
+- **Liked:** "A proof is feedback I can't talk my way past." Errors often named the fix, and a failed proof showed the values that broke it. Conformance passed 39 minutes after the start.
+- **Struggled with:** knowing whether it was proving the right thing. Its first spec accepted a server that refuses every audio frame. A code review caught that, not the proof.
+- **What the proofs missed:** all of the real bugs in the first version. They covered just 74 of its 988 lines, and the bugs were elsewhere. Tests and code review found those. The proofs cover much more now, but [they still don't show that the server answers, or how fast](docs/RESULTS.md#rattle-the-one-with-proofs).
+
+[Rattle's full build log](services/rattle/BENCHMARK.md#agent-build-log)
+
+Both ended up in roughly the same place. The language helped with local mistakes, but it took tests, load and code review to find the rest.
+
 ---
 
 [Detailed results](docs/RESULTS.md) · [Methodology](docs/METHODOLOGY.md) · [Research log and other docs](docs/README.md)
