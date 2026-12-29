@@ -22,6 +22,29 @@ Details: `docs/research/LOG.md`, from 2026-12-27 22:54 to 2026-12-28 10:18.
 | `protocol/` | 659 | Handshake, WebSocket messages, JSON, timer and replies, without IO | proved | two rules proved, the rest unit tests |
 | `gateway/` | 307 | Sockets, clock and HTTP/2 | proved | tests over real sockets |
 
+## It passes again above its limit
+
+On 1 vCPU this server fails at about 5,000 to 6,000 streams, then passes at some higher loads. These runs from the evening of 2026-12-28 use the same image as the 4,900 result. The number is the p95 latency from the newest audio frame, whose limit is 350 ms.
+
+| Streams | Run 1 | Run 2 |
+|---:|---|---|
+| 5,000 | pass (314 ms) | fail (510 ms) |
+| 5,200 | fail (497 ms) | fail (432 ms) |
+| 5,600 | fail (965 ms) | fail (956 ms) |
+| 6,000 | fail (1,861 ms) | fail (1,873 ms) |
+| 6,500 | pass (179 ms) | pass (180 ms) |
+| 7,000 | pass (201 ms) | fail (1,990 ms) |
+| 7,500 | pass (230 ms) | pass (240 ms) |
+| 7,600 | fail (1,983 ms) | |
+| 7,800 | fail (1,983 ms) | |
+| 8,000 | fail (1,986 ms) | |
+| 9,000 | fail (2,054 ms) | fail (2,075 ms) |
+
+- **Two passes and a fail above would give 7,500.** We list 4,900, because it is the highest load with no failure at or below it. That is stricter than the rule for the other servers, whose limits may hide the same pattern: most were never tried well above their first failure.
+- **The cause isn't known.** It isn't the build: optimizing the program as a whole saved about 0.5% of the CPU.
+- **2 vCPU: 11,300,** which passed twice. 11,400 and 11,800 failed once each. Nothing between 1,800 and 7,200 was tried there, so a failing range could have been missed.
+- **Async Rust got the same second look** at 8,400 and 9,200, and failed all four runs.
+
 ## What is proved
 
 **The whole program has no undefined behavior,** such as memory corruption, for any input and any schedule of its threads. Rattle checks this of our code and the libraries together, down to the executable. The image's build runs the check and fails if it doesn't pass. The check needed no change to our code: it had been switched off, and Rattle's stock tactic answers the two goals that were left ([gateway/proofs/Lib.antt](gateway/proofs/Lib.antt)). It says nothing about what the program does. `main` promises nothing more, so a server that panics, hangs or sends nonsense would pass too.
@@ -106,6 +129,6 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 
 - No test counts system calls, so nothing would notice if the skipped read came back. The library's own edge tests were run by hand, and no step here runs them.
 - The repaired read costs a lock, and a wait that is given up forgets that the socket was empty. A profile puts these at about 0.7% and at most 1.2% of the core. Keeping that knowledge until the next `clear` should pass the proof, but wasn't tried.
-- No measurement at 2 vCPU, and none of memory under load. Idle memory is about 260 MiB under Rosetta and about 1 MiB on the node.
+- No measurement of memory under load. Idle memory is about 260 MiB under Rosetta and about 1 MiB on the node.
 - Nobody here has bootstrapped the compiler.
 - Not in `just check`, `scripts/doctor.sh` or CI.

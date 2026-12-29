@@ -59,7 +59,8 @@ RATTLE_ASYNC = "Rattle / rattle-async"
 # 1 vCPU: edges after the 2026-12-17 review fixes, Rust / Tokio after its session
 # loop was rewritten on 12-19 (image lean-only), Rust / mio after its copies were
 # removed on 12-28 (image exp3-direct), Blood on 12-28 (image blood-loops),
-# Rattle on 12-28 (image rattle-hc-4) (co-located, pinned homelab,
+# Rattle on 12-28 (image rattle-hc-4; at 1 vCPU it fails above 4,900 but passes again
+# at 6,500 and 7,500, see its BENCHMARK.md) (co-located, pinned homelab,
 # harness v2, load generator connecting by Service IP; docs/research/LOG.md).
 # Confirmed = passed twice with a fail one step above; PASSED_ONCE below marks
 # the rest. Five servers are shown at a changed deployment setting, see
@@ -78,7 +79,7 @@ RUNTIMES: list[tuple[str, int, int | None, int, int, int, str]] = [
     (TYPESCRIPT_BUN, 5900, None, 932, 10, 0, "left"),
     (OCAML_ASYNC, 5900, None, 1039, 0, 17, "center"),
     (GO_HTTP, 5700, 6900, 802, 10, 0, "left"),
-    (RATTLE_ASYNC, 4900, None, 939, -10, 0, "right"),
+    (RATTLE_ASYNC, 4900, 11300, 939, -10, 0, "right"),
     (JAVA_HELIDON, 3700, 7200, 1013, -10, 0, "right"),
     (SCALA_PEKKO, 2000, 2800, 846, 10, 2, "left"),
     (PYTHON_FT, 1700, 3000, 597, 12, 0, "left"),
@@ -160,6 +161,7 @@ NOT_MEASURED_WHY = {
 }
 # Rust / mio is left out: it held more on 1 vCPU than on 2, so there is no step to fit.
 # Blood is left out too: 2 vCPU is a lower bound and 4 wasn't measured.
+# Rattle wasn't measured at 4 either.
 SCALING_ORDER = [
     ELIXIR_PHOENIX,
     PYTHON_FT,

@@ -18,7 +18,7 @@ Concurrent WebSocket sessions held inside the [SLO](METHODOLOGY.md#the-slo-what-
 | TypeScript 6.0.3 / [Bun 1.3.13](https://bun.sh/) | event loop (the runtime's), callbacks | 5900 | not measured | 932 | [runs](../services/typescript-bun/BENCHMARK.md) |
 | OCaml 5.4.1 / Async | async tasks, one thread | 5900† | — | 1039 | [runs](../services/ocaml-websocket-async/BENCHMARK.md) |
 | Go 1.26.10 / `net/http` | goroutines | 5700† | 6900† (1.21×) | 802 | [runs](../services/go-nethttp/BENCHMARK.md) |
-| [Rattle](https://github.com/anthropics/rattle) `3237c149` / [rattle-async](https://github.com/by77er/rattle-async) | async tasks | 4900 | not measured | 939 | [runs](../services/rattle/BENCHMARK.md) |
+| [Rattle](https://github.com/anthropics/rattle) `3237c149` / [rattle-async](https://github.com/by77er/rattle-async) | async tasks | 4900 | 11300 | 939 | [runs](../services/rattle/BENCHMARK.md) |
 | Java 25.0.3+9 / [Helidon Níma](https://helidon.io/) | virtual threads | 3700† | 7200† (1.95×) | 1013 | [runs](../services/java-helidon-nima/BENCHMARK.md) |
 | Scala 3.3.7 / [Apache Pekko](https://pekko.apache.org/) | actors (Pekko, with streams) | 2000 | 2800 (1.40×) | 846 | [runs](../services/scala-pekko/BENCHMARK.md) |
 | CPython 3.15.2t free-threaded / FastAPI + Granian | async tasks | 1700 | 3000 (1.76×) | 597 | [runs](../services/python-fastapi/BENCHMARK.md) |
@@ -30,7 +30,7 @@ The [build pins](../versions.lock.toml) include Clang 21.1.8 for C++23 and Erlan
 How to read it:
 
 - "How it is written" is the strategy, not the runtime. On Linux every server here ends up on epoll. What differs is whether the server's own code runs as callbacks on the event loop, or a runtime such as Tokio, OCaml's Async or Go's scheduler runs tasks, goroutines, threads or actors on top of it.
-- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Blood on 12-28; Rattle on 12-28, being remeasured because 4900 may be too low), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
+- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Blood on 12-28; Rattle on 12-28), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
 - Unless marked "≥", each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
 - "≥" rows are lower bounds: above about 12,500 sessions the load generator, not the server, ends the measurement.
 - Rust on `mio` holds less on 2 vCPU than on 1. At 2 vCPU it fails on [short bursts of errors](../services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1) with CPU to spare.
@@ -79,7 +79,7 @@ We collected one profile per row. The Rust server using `mio` also uses a second
 
 ## Rattle: the one with proofs
 
-Rattle is a language close to Rust whose compiler checks proofs about the program. This server holds 4,900 streams on 1 vCPU: less than async Rust (7,400), more than Python (1,700).
+Rattle is a language close to Rust whose compiler checks proofs about the program. This server holds 4,900 streams on 1 vCPU: less than async Rust (7,400), more than Python (1,700). It fails from 5,200 to 6,000 and then [passes again at 6,500 and 7,500](../services/rattle/BENCHMARK.md#it-passes-again-above-its-limit), so 4,900 is the highest load with no failure at or below it. By the rule used for the other servers it would be 7,500.
 
 - **Proved, for every input and every schedule of its threads:** the whole program, libraries included, has no undefined behavior such as memory corruption. For each session, at most one request is open at a time, and a request carries exactly the audio frames that it names.
 - **Not proved:** that the server answers, that it never hangs or panics, or what its replies say. The harness checks replies, audio and latency, as for every server here, but only in the runs that we did.

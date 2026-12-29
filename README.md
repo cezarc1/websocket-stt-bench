@@ -100,7 +100,7 @@ Ranked by capacity on 1 vCPU. The top two are too close to call. Unless marked *
 | [TypeScript 6.0.3 / Bun 1.3.13](services/typescript-bun)           | event loop callbacks       |      5,900 | not measured |           932 |
 | [OCaml 5.4.1 / Async](services/ocaml-websocket-async)              | async tasks                |     5,900† |            — |         1,039 |
 | [Go 1.26.10 / `net/http`](services/go-nethttp)                     | goroutines                 |     5,700† |       6,900† |           802 |
-| [Rattle / rattle-async](services/rattle)‡                          | async tasks                |      4,900 | not measured |           939 |
+| [Rattle / rattle-async](services/rattle)‡                          | async tasks                |      4,900 |       11,300 |           939 |
 | [Java 25.0.3+9 / Helidon Níma](services/java-helidon-nima)         | virtual threads            |     3,700† |       7,200† |         1,013 |
 | [Scala 3.3.7 / Pekko](services/scala-pekko)                        | actors                     |      2,000 |        2,800 |           846 |
 | [Python 3.15.2t free-threaded / FastAPI](services/python-fastapi)  | async tasks                |      1,700 |        3,000 |           597 |
@@ -112,7 +112,7 @@ Ranked by capacity on 1 vCPU. The top two are too close to call. Unless marked *
 - **§** On 2 vCPUs this server fails on [short bursts of errors](services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1), not on CPU. It also had a second round of tuning on December 28 that most of the others didn't get.
 - **†** The server ran with a [tuned deployment setting](docs/RESULTS.md#the-rows-that-depend-on-a-setting).
 - **¶** Added on December 28 and tuned from a profile. Past its 1 vCPU limit it runs out of memory and dies. Long runs, clients that stop reading and losing the model server under load are [untested](docs/RESULTS.md#blood-a-new-language-and-what-its-compiler-didnt-catch).
-- **‡** Added on December 28. The 1 vCPU number is being remeasured and may be too low: a later single run passed at 7,000 streams. [What its proofs cover, and what they don't](docs/RESULTS.md#rattle-the-one-with-proofs).
+- **‡** Added on December 28. On 1 vCPU it also passed twice at 7,500, but it failed every run from 5,200 to 6,000, so [we list 4,900](services/rattle/BENCHMARK.md#it-passes-again-above-its-limit). [What its proofs cover, and what they don't](docs/RESULTS.md#rattle-the-one-with-proofs).
 
 ### What counts as a pass?
 
@@ -144,7 +144,7 @@ docker compose --profile single --profile loadgen down
 ## To do
 
 - [ ] Give the agents the same small change in each language. Measure elapsed time, CPU time and attempts until tests pass. Track initial builds separately from incremental edits.
-- [ ] Measure [Rattle](services/rattle) on 2 vCPUs.
+- [ ] Find out why [Rattle](services/rattle) fails from 5,200 to 6,000 streams on 1 vCPU and then passes at 6,500.
 - [ ] Test [Blood](services/blood-vein) with long runs, clients that stop reading and a model server that goes away. I'm also curious how much time its incremental checks and selective test runs would save here.
 
 ---
