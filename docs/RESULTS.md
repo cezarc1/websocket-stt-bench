@@ -30,7 +30,7 @@ The [build pins](../versions.lock.toml) include Clang 21.1.8 for C++23 and Erlan
 How to read it:
 
 - "How it is written" is the strategy, not the runtime. On Linux every server here ends up on epoll. What differs is whether the server's own code runs as callbacks on the event loop, or a runtime such as Tokio, OCaml's Async or Go's scheduler runs tasks, goroutines, threads or actors on top of it.
-- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Blood on 12-28; Rattle on 12-28), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
+- Measured 2026-12-17 and 18 (async Rust on 12-19, after its session loop was rewritten; Rust on `mio` on 12-28, after its [payload copies were removed](../services/rust-sync/BENCHMARK.md#removing-the-payload-copies); Blood on 12-28; Rattle on 12-28, being remeasured because 4900 may be too low), after a code review of every server, on one pinned k3s node (i9-13900F), every server with the same pod shape and the same harness.
 - Unless marked "≥", each number is the highest load that passed twice with a fail above it. Read it as ±1–2 search steps.
 - "≥" rows are lower bounds: above about 12,500 sessions the load generator, not the server, ends the measurement.
 - Rust on `mio` holds less on 2 vCPU than on 1. At 2 vCPU it fails on [short bursts of errors](../services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1) with CPU to spare.

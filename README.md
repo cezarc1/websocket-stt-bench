@@ -112,7 +112,7 @@ Ranked by capacity on 1 vCPU. The top two are too close to call. Unless marked *
 - **§** On 2 vCPUs this server fails on [short bursts of errors](services/rust-sync/BENCHMARK.md#why-2-vcpus-hold-less-than-1), not on CPU. It also had a second round of tuning on December 28 that most of the others didn't get.
 - **†** The server ran with a [tuned deployment setting](docs/RESULTS.md#the-rows-that-depend-on-a-setting).
 - **¶** Added on December 28 and tuned from a profile. Past its 1 vCPU limit it runs out of memory and dies. Long runs, clients that stop reading and losing the model server under load are [untested](docs/RESULTS.md#blood-a-new-language-and-what-its-compiler-didnt-catch).
-- **‡** Added on December 28. [What its proofs cover, and what they don't](docs/RESULTS.md#rattle-the-one-with-proofs).
+- **‡** Added on December 28. The 1 vCPU number is being remeasured and may be too low: a later single run passed at 7,000 streams. [What its proofs cover, and what they don't](docs/RESULTS.md#rattle-the-one-with-proofs).
 
 ### What counts as a pass?
 

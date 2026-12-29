@@ -108,4 +108,4 @@ The gateway is built and run in `linux/amd64` containers and needs AVX2, which D
 - The repaired read costs a lock, and a wait that is given up forgets that the socket was empty. A profile puts these at about 0.7% and at most 1.2% of the core. Keeping that knowledge until the next `clear` should pass the proof, but wasn't tried.
 - No measurement at 2 vCPU, and none of memory under load. Idle memory is about 260 MiB under Rosetta and about 1 MiB on the node.
 - Nobody here has bootstrapped the compiler.
-- Not in `just check`, `scripts/doctor.sh` or CI, and not in the charts.
+- Not in `just check`, `scripts/doctor.sh` or CI.
